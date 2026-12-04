@@ -1,0 +1,210 @@
+//! Scale test: many nodes shard down from full arcs over real gossip on the
+//! in-memory transport. The other functional tests use at most 16 nodes.
+//!
+//! Two questions, from the polite-shrink simulator:
+//! - does the rule still settle, and stay at or above the target once it
+//!   gets there, with 50+ nodes?
+//! - does the kitsune2 default (V6 + `announce_alongside`) end up with a
+//!   few agents holding most of the ring and most holding almost nothing?
+//!   The simulator says the busiest 10% hold about 90% at 200 nodes. V7
+//!   (`coordinated_growth`) should spread it out more.
+//!
+//! Ignored: run by hand.
+//!   SCALE_NODES (default 50), SCALE_RULE = default | v7 (default "default"),
+//!   SCALE_TARGET (default 3), SCALE_DEADLINE_S (default 900)
+//!
+//! Prints progress every 30 s and a summary line. Asserts nothing about
+//! speed; fails only if a sector drops below the target after every sector
+//! first reached it, with no peer deaths.
+#![cfg(feature = "sharding")]
+
+mod common;
+
+use common::*;
+use kitsune2_api::{AgentInfoSigned, DhtArc};
+use kitsune2_gossip::harness::K2GossipFunctionalTestFactory;
+use kitsune2_gossip::{K2GossipConfig, K2ShardingConfig};
+use kitsune2_test_utils::space::TEST_SPACE_ID;
+use std::sync::Arc;
+use std::time::Duration;
+
+const SETTLE: Duration = Duration::from_secs(15);
+
+fn env<T: std::str::FromStr>(key: &str, default: T) -> T {
+    std::env::var(key)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
+fn config(target: u32, v7: bool) -> K2ShardingConfig {
+    K2ShardingConfig {
+        target_redundancy: target,
+        clamp_min_peers: 2,
+        check_interval_ms: 100,
+        grow_persistence: 1.0,
+        shrink_persistence: 4.0,
+        intent_wait: 2.5,
+        intent_min_wait_ms: 1_000,
+        lag_floor_ms: 250,
+        lag_ceiling_ms: 2_000,
+        agentinfo_encoding: false,
+        patient_lowest: true,
+        withdraw_on_stand_down: true,
+        require_recent_contact: recent_contact(),
+        forgive_returned: true,
+        announce_alongside: true,
+        coordinated_growth: v7,
+        critical_repair: true,
+        pinned: false,
+        probe_sibling_holders: probe_holders(),
+        probe_interval_ms: 1_000,
+    }
+}
+
+/// How the ring is shared out: (share held by the busiest 10% of agents,
+/// median sectors per agent, most sectors held by one agent).
+fn concentration(agents: &[AgentView]) -> (f64, u32, u32) {
+    let mut w: Vec<u32> = agents
+        .iter()
+        .map(|(_, _, r)| r.map_or(0, |(s, e)| e - s))
+        .collect();
+    w.sort_unstable_by(|a, b| b.cmp(a));
+    let total: u32 = w.iter().sum();
+    let top = w.len().div_ceil(10);
+    let top_sum: u32 = w[..top].iter().sum();
+    let median = w[w.len() / 2];
+    (top_sum as f64 / total.max(1) as f64, median, w[0])
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "scale test, run by hand"]
+async fn scale() {
+    let _serial = SERIAL.lock().await;
+    let n: usize = env("SCALE_NODES", 50);
+    let target: u32 = env("SCALE_TARGET", 3);
+    let deadline_s: u64 = env("SCALE_DEADLINE_S", 900);
+    let rule = std::env::var("SCALE_RULE").unwrap_or("default".into());
+    let v7 = rule == "v7";
+    let events = events();
+    events.lock().unwrap().clear();
+
+    let t_setup = std::time::Instant::now();
+    let factory = K2GossipFunctionalTestFactory::create(
+        TEST_SPACE_ID,
+        true,
+        Some(K2GossipConfig {
+            initiate_interval_ms: 250,
+            min_initiate_interval_ms: 250,
+            initial_initiate_interval_ms: 100,
+            initiate_jitter_ms: 100,
+            ..Default::default()
+        }),
+    )
+    .await
+    .with_sharding_config(config(target, v7));
+    let mut harnesses = Vec::new();
+    let mut infos: Vec<Arc<AgentInfoSigned>> = Vec::new();
+    for _ in 0..n {
+        let node = factory.new_instance().await;
+        seed_ops(&node).await;
+        infos.push(node.join_local_agent(DhtArc::FULL).await);
+        harnesses.push(node);
+    }
+    for node in &harnesses {
+        node.space.peer_store().insert(infos.clone()).await.unwrap();
+    }
+    let nodes: Vec<_> = harnesses.iter().collect();
+    println!(
+        "{rule} N={n} R={target}: {n} nodes up in {:.1}s",
+        t_setup.elapsed().as_secs_f64()
+    );
+
+    let start = tokio::time::Instant::now();
+    let deadline = start + Duration::from_secs(deadline_s);
+    let mut armed_at: Option<f64> = None;
+    let mut dips = 0usize;
+    let mut worst = u32::MAX;
+    let mut last = Vec::new();
+    let mut stable_since = start;
+    let mut next_report = start + Duration::from_secs(30);
+    let count = |what: &str| {
+        events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, m)| m == what)
+            .count()
+    };
+    let (settled, final_view) = loop {
+        let now = agents(&nodes).await;
+        let cov = coverage(&now);
+        let min = *cov.iter().min().unwrap();
+        match armed_at {
+            Some(_) => {
+                if min < target {
+                    dips += 1;
+                    worst = worst.min(min);
+                }
+            }
+            None if min >= target => {
+                armed_at = Some(start.elapsed().as_secs_f64())
+            }
+            None => {}
+        }
+        let t = tokio::time::Instant::now();
+        if cov != last {
+            last = cov.clone();
+            stable_since = t;
+        } else if count(EXECUTED) > 0 && stable_since.elapsed() >= SETTLE {
+            break (true, now);
+        }
+        if t >= next_report {
+            let (top, med, max) = concentration(&now);
+            println!(
+                "  t={:>4.0}s min cov {min}, copies {}, executed {}, grows {}, \
+                 top10% {:.0}%, median {med}, max {max}",
+                start.elapsed().as_secs_f64(),
+                cov.iter().sum::<u32>(),
+                count(EXECUTED),
+                count(GREW) + count(GROW_EXECUTED) + count(CRITICAL_REPAIR),
+                100.0 * top
+            );
+            next_report += Duration::from_secs(30);
+        }
+        if t >= deadline {
+            break (false, now);
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+
+    let cov = coverage(&final_view);
+    let (top, med, max) = concentration(&final_view);
+    let below = cov.iter().filter(|&&c| c < target).count();
+    let at = cov.iter().filter(|&&c| c == target).count();
+    let stuck = could_shrink(&final_view, target).len();
+    println!(
+        "RESULT {rule} N={n} R={target}: settled {settled} at {:.0}s \
+         (all sectors reached R at {}), copies {} (floor {}), sectors at R \
+         {at}/{}, below R {below}, dips after reaching R {dips} (worst {}), \
+         still able to shrink {stuck}, top10% hold {:.0}%, median agent {med} \
+         sectors, busiest {max}; announced {}, executed {}, stood down {}, \
+         grows {}",
+        (stable_since - start).as_secs_f64(),
+        armed_at.map_or("never".into(), |a| format!("{a:.0}s")),
+        cov.iter().sum::<u32>(),
+        NUM_SECTORS * target,
+        cov.len(),
+        if dips > 0 {
+            worst.to_string()
+        } else {
+            "-".into()
+        },
+        100.0 * top,
+        count(ANNOUNCED),
+        count(EXECUTED),
+        count(STOOD_DOWN),
+        count(GREW) + count(GROW_EXECUTED) + count(CRITICAL_REPAIR),
+    );
+    assert_eq!(dips, 0, "coverage fell below the target with no deaths");
+}

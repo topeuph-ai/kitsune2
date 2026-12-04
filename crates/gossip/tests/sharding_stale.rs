@@ -97,6 +97,7 @@ async fn stale_run(
         patient_lowest,
         withdraw_on_stand_down: withdraw,
         require_recent_contact: recent_contact(),
+        forgive_returned: true,
         announce_alongside: true,
         coordinated_growth: coordinated_growth(),
         critical_repair: true,
