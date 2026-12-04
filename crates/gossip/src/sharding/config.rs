@@ -178,6 +178,23 @@ pub struct K2ShardingConfig {
     #[cfg_attr(feature = "schema", schemars(default))]
     pub require_recent_contact: bool,
 
+    /// Count a peer marked unresponsive again once it has gossiped with
+    /// this node since the mark, for as long as it stays in contact (heard
+    /// from within the current wait).
+    ///
+    /// kitsune2 keeps a peer's unresponsive mark until the peer's agent
+    /// info expires, 5-20 minutes later, even if the peer is back within
+    /// seconds. Without this, every brief absence (a laptop sleeping, a
+    /// phone changing network) makes peers treat the returned holder as
+    /// gone and grow to cover for it. Safe in the same way as
+    /// `require_recent_contact`: a returned peer counts only while it is
+    /// actually heard from, so if it goes away again it stops counting
+    /// within one wait, mark or no mark.
+    ///
+    /// Default: true
+    #[cfg_attr(feature = "schema", schemars(default))]
+    pub forgive_returned: bool,
+
     /// Let an agent announce a shrink alongside lower-id agents racing it
     /// for the same range, when there is room for all of them.
     ///
@@ -266,6 +283,7 @@ impl Default for K2ShardingConfig {
             patient_lowest: true,
             withdraw_on_stand_down: true,
             require_recent_contact: true,
+            forgive_returned: true,
             announce_alongside: true,
             coordinated_growth: false,
             critical_repair: true,

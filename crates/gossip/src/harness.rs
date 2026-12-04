@@ -36,6 +36,8 @@ pub struct K2GossipFunctionalTestHarness {
     pub op_store: GossipOpStore,
     /// The peer meta store.
     pub peer_meta_store: Arc<K2PeerMetaStore>,
+    /// The transport, so tests can drop connections.
+    pub transport: kitsune2_api::DynTransport,
     /// The abort handle for the process task.
     ///
     /// This simulates the process of checking incoming ops and adding them to the DHT model.
@@ -582,6 +584,7 @@ impl K2GossipFunctionalTestFactory {
             space,
             op_store,
             peer_meta_store: Arc::new(peer_meta_store),
+            transport,
             process_abort_handle,
         }
     }

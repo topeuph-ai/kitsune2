@@ -216,7 +216,16 @@ impl TxImpHnd {
             match message_type {
                 K2WireType::Unspecified => Ok(()),
                 K2WireType::Preflight => {
-                    self.handler.preflight_validate_incoming(peer, data).await
+                    self.handler
+                        .preflight_validate_incoming(peer.clone(), data)
+                        .await?;
+                    // A preflight is the first thing a peer sends on a new
+                    // connection: it is reachable again, so lift any
+                    // unresponsive mark rather than waiting for it to lapse.
+                    if clear_on_contact() {
+                        self.clear_unresponsive(peer).await;
+                    }
+                    Ok(())
                 }
                 K2WireType::Notify => {
                     if let Some(space_id) = space_id {
@@ -275,6 +284,23 @@ impl TxImpHnd {
                 };
             }
             Ok(())
+        })
+    }
+
+    /// Lift a peer URL's unresponsive mark in every space, because the
+    /// peer has just been heard from.
+    pub fn clear_unresponsive(&self, peer: Url) -> BoxFut<'_, ()> {
+        let space_map = self.space_map.lock().unwrap().clone();
+        Box::pin(async move {
+            for (space_id, space_handler) in space_map.iter() {
+                if let Err(e) =
+                    space_handler.clear_unresponsive(peer.clone()).await
+                {
+                    tracing::error!(
+                        "Failed to clear unresponsive mark for {peer} in space {space_id}: {e}"
+                    );
+                }
+            }
         })
     }
 
@@ -934,6 +960,21 @@ pub trait TxHandler: TxBaseHandler {
     }
 }
 
+static CLEAR_ON_CONTACT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+
+/// Whether a peer's unresponsive mark is lifted when it connects again
+/// (default on). Off restores the old behaviour, where the mark stays
+/// until it expires; tests switch it to compare the two.
+#[doc(hidden)]
+pub fn set_clear_on_contact(on: bool) {
+    CLEAR_ON_CONTACT.store(on, std::sync::atomic::Ordering::SeqCst);
+}
+
+fn clear_on_contact() -> bool {
+    CLEAR_ON_CONTACT.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 /// Trait-object [TxHandler].
 pub type DynTxHandler = Arc<dyn TxHandler>;
 
@@ -959,6 +1000,12 @@ pub trait TxSpaceHandler: TxBaseHandler {
         when: Timestamp,
     ) -> BoxFut<'_, K2Result<()>> {
         drop((peer, when));
+        Box::pin(async move { Ok(()) })
+    }
+
+    /// Lift a peer's unresponsive mark in the space's peer meta store.
+    fn clear_unresponsive(&self, peer: Url) -> BoxFut<'_, K2Result<()>> {
+        drop(peer);
         Box::pin(async move { Ok(()) })
     }
 

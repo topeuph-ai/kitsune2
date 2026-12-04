@@ -190,6 +190,8 @@ impl K2Sharding {
         // here, the analogue of departed arcs ageing out of a declared
         // snapshot.
         let mut gone = own_ids.clone();
+        // Marked peers and when they were marked, for `forgive_returned`.
+        let mut marked_at: Vec<(AgentId, Url, Timestamp)> = Vec::new();
         for peer in &peers {
             if peer.is_tombstone || gone.contains(&peer.agent) {
                 continue;
@@ -202,19 +204,20 @@ impl K2Sharding {
             if view_delay::ignore_unresponsive() {
                 continue;
             }
-            if let Ok(Some(_)) =
-                self.peer_meta_store.get_unresponsive(url).await
+            if let Ok(Some(when)) =
+                self.peer_meta_store.get_unresponsive(url.clone()).await
             {
                 gone.insert(peer.agent.clone());
+                marked_at.push((peer.agent.clone(), url, when));
             }
         }
 
         // Redundancy provided by (responsive) remote peers only; each
         // agent's view adds this node's *other* local agents back in
         // below.
-        let base_cov = others_coverage(&peers, &gone);
+        let mut base_cov = others_coverage(&peers, &gone);
 
-        let visible_peers = peers
+        let mut visible_peers = peers
             .iter()
             .filter(|p| !p.is_tombstone && !gone.contains(&p.agent))
             .count()
@@ -261,6 +264,28 @@ impl K2Sharding {
                 .retain(|u, _| urls.contains(u));
         }
         let lag = self.lag_estimate(&peers, &gone, now).await;
+
+        // A marked peer that has gossiped with us since it was marked is
+        // back: count it again while it stays in recent contact, rather
+        // than for as long as kitsune2 keeps the mark (5-20 minutes).
+        if self.config.forgive_returned && !marked_at.is_empty() {
+            let back = self.returned_peers(&marked_at, lag, now).await;
+            if !back.is_empty() {
+                for a in &back {
+                    gone.remove(a);
+                }
+                tracing::debug!(
+                    n = back.len(),
+                    "sharding: counting returned peers despite their mark"
+                );
+                base_cov = others_coverage(&peers, &gone);
+                visible_peers = peers
+                    .iter()
+                    .filter(|p| !p.is_tombstone && !gone.contains(&p.agent))
+                    .count()
+                    + local_agents.len();
+            }
+        }
 
         // Coverage for shrink decisions: with `require_recent_contact`,
         // only holders heard from within the current wait count.
@@ -1027,6 +1052,45 @@ impl K2Sharding {
             lag.mul_f64(self.config.intent_wait),
             Duration::from_millis(self.config.intent_min_wait_ms as u64),
         )
+    }
+
+    /// Of the peers marked unresponsive, those heard from (a gossip
+    /// round completed, either direction) after they were marked and
+    /// within the current wait. Updates the contact record for them, as
+    /// `silent_peers` does for unmarked peers.
+    async fn returned_peers(
+        &self,
+        marked: &[(AgentId, Url, Timestamp)],
+        lag: Duration,
+        now: Timestamp,
+    ) -> HashSet<AgentId> {
+        let lease = self.wait_for(lag);
+        let mut counts = Vec::new();
+        for (agent, url, when) in marked {
+            let n = self
+                .peer_meta_store
+                .completed_rounds(url.clone())
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or(0);
+            counts.push((agent.clone(), url.clone(), *when, n));
+        }
+        let mut contact = self.contact.lock().expect("poisoned");
+        let mut back = HashSet::new();
+        for (agent, url, when, n) in counts {
+            let entry = contact.entry(url).or_insert((n, None));
+            if n > entry.0 {
+                *entry = (n, Some(now));
+            }
+            if let Some(heard) = entry.1
+                && heard > when
+                && (now - heard).unwrap_or_default() < lease
+            {
+                back.insert(agent);
+            }
+        }
+        back
     }
 
     /// Update the record of when each peer was last heard from, and
