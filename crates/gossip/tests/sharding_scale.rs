@@ -206,5 +206,63 @@ async fn scale() {
         count(STOOD_DOWN),
         count(GREW) + count(GROW_EXECUTED) + count(CRITICAL_REPAIR),
     );
+    id_effect(&nodes, &rule).await;
     assert_eq!(dips, 0, "coverage fell below the target with no deaths");
+}
+
+/// Ranks 0..n with ties averaged (for Spearman).
+fn ranks(v: &[f64]) -> Vec<f64> {
+    let mut idx: Vec<usize> = (0..v.len()).collect();
+    idx.sort_by(|&a, &b| v[a].partial_cmp(&v[b]).unwrap());
+    let mut r = vec![0.0; v.len()];
+    let mut i = 0;
+    while i < idx.len() {
+        let mut j = i;
+        while j + 1 < idx.len() && v[idx[j + 1]] == v[idx[i]] {
+            j += 1;
+        }
+        for k in i..=j {
+            r[idx[k]] = (i + j) as f64 / 2.0;
+        }
+        i = j + 1;
+    }
+    r
+}
+
+fn spearman(x: &[f64], y: &[f64]) -> f64 {
+    let (rx, ry) = (ranks(x), ranks(y));
+    let n = rx.len() as f64;
+    let (mx, my) = (rx.iter().sum::<f64>() / n, ry.iter().sum::<f64>() / n);
+    let (mut sxy, mut sxx, mut syy) = (0.0, 0.0, 0.0);
+    for (a, b) in rx.iter().zip(&ry) {
+        sxy += (a - mx) * (b - my);
+        sxx += (a - mx) * (a - mx);
+        syy += (b - my) * (b - my);
+    }
+    if sxx == 0.0 || syy == 0.0 { 0.0 } else { sxy / (sxx * syy).sqrt() }
+}
+
+/// Does final arc size follow the agent id? Shrink races are broken by
+/// id (controller.rs `lower_racer`: the lower id goes first), and the
+/// polite-shrink simulator found that this leaves the HIGH ids big
+/// (results/pileup_log.md). Prints the rank correlation of final sectors
+/// with the id's place in that order, and each agent's size in id order.
+async fn id_effect(nodes: &[&kitsune2_gossip::harness::K2GossipFunctionalTestHarness], rule: &str) {
+    let mut v = Vec::new();
+    for node in nodes {
+        for agent in node.space.local_agent_store().get_all().await.unwrap() {
+            let w = sectors(agent.get_cur_storage_arc()).map_or(0, |(s, e)| e - s);
+            v.push((agent.agent().clone(), agent.agent().loc(), w));
+        }
+    }
+    v.sort_by(|a, b| a.0.cmp(&b.0));
+    let order: Vec<f64> = (0..v.len()).map(|i| i as f64).collect();
+    let loc: Vec<f64> = v.iter().map(|x| x.1 as f64).collect();
+    let size: Vec<f64> = v.iter().map(|x| x.2 as f64).collect();
+    println!(
+        "IDS {rule}: final sectors vs place in the id order (lowest first)          rho {:+.2}; vs ring location rho {:+.2}; sizes in id order: {:?}",
+        spearman(&order, &size),
+        spearman(&loc, &size),
+        v.iter().map(|x| x.2).collect::<Vec<_>>()
+    );
 }
