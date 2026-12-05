@@ -1,7 +1,7 @@
 //! The sharding controller: decides target arcs and coordinates shrinks.
 
 use super::blocks::{
-    MAX_LEVEL, block_arc, home_sector, sibling_half, vacate_half,
+    MAX_LEVEL, block, block_arc, home_sector, sibling_half, vacate_half,
 };
 use super::coverage::{min_over, others_coverage, subtract_sectors};
 use super::intents::{
@@ -41,6 +41,8 @@ struct AgentControl {
     grow_acc: Duration,
     /// How long the shrink condition has held continuously.
     shrink_acc: Duration,
+    /// How long an expanding-repair hole has been seen continuously.
+    repair_acc: Duration,
     /// An announced, not yet executed, shrink.
     pending: Option<PendingShrink>,
     /// An announced, not yet executed, grow (V7 coordinated growth). Its
@@ -383,6 +385,7 @@ impl K2Sharding {
                         target_level: MAX_LEVEL,
                         grow_acc: Duration::ZERO,
                         shrink_acc: Duration::ZERO,
+                        repair_acc: Duration::ZERO,
                         pending: None,
                         pending_grow: None,
                         syncing_grow: None,
@@ -587,6 +590,35 @@ impl K2Sharding {
         let grow_need = lag.mul_f64(cfg.grow_persistence);
         let shrink_need = lag.mul_f64(cfg.shrink_persistence);
 
+        // Expanding-ring repair (V4): a short sector further out than the
+        // sibling half, in nobody's reach one doubling up.
+        if cfg.expanding_repair && !grow_cond && ctl.pending.is_none() {
+            let eff = grow_view(&grow_cov, live_intents, agent.agent());
+            match repair_hole(&eff, ctl.home, ctl.declared_level, cfg.target_redundancy) {
+                Some((g, range)) => {
+                    ctl.repair_acc += elapsed;
+                    let need = grow_need
+                        + lag.mul_f64((g - 1) as f64 * cfg.repair_stagger);
+                    if ctl.repair_acc >= need {
+                        ctl.repair_acc = Duration::ZERO;
+                        tracing::debug!(
+                            agent = ?agent.agent(),
+                            ring = g,
+                            start = range.0,
+                            end = range.1,
+                            "sharding: expanding repair"
+                        );
+                        self.grow(agent, ctl, &grow_cov, live_intents, lag, now, range)
+                            .await;
+                        return;
+                    }
+                }
+                None => ctl.repair_acc = Duration::ZERO,
+            }
+        } else {
+            ctl.repair_acc = Duration::ZERO;
+        }
+
         if grow_cond && ctl.grow_acc >= grow_need {
             // Safety first: growing wins over shrinking.
             if grow_short_without_intents {
@@ -610,7 +642,8 @@ impl K2Sharding {
                     "sharding: grow cause: announced vacates only"
                 );
             }
-            self.grow(agent, ctl, &grow_cov, live_intents, lag, now)
+            let range = sibling_half(ctl.home, ctl.declared_level);
+            self.grow(agent, ctl, &grow_cov, live_intents, lag, now, range)
                 .await;
         } else if shrink_cond && ctl.shrink_acc >= shrink_need {
             // Patient lowest: hold off while a lower id is racing us for
@@ -670,12 +703,12 @@ impl K2Sharding {
         live_intents: &[(AgentId, ShrinkIntent)],
         lag: Duration,
         now: Timestamp,
+        range: (u32, u32),
     ) {
         let cfg = &self.config;
         if !cfg.coordinated_growth {
             return self.start_grow(agent, ctl);
         }
-        let range = sibling_half(ctl.home, ctl.declared_level);
         if cfg.critical_repair
             && is_critical(&grow_view(cov, live_intents, agent.agent()), range)
         {
@@ -1554,6 +1587,33 @@ fn grow_view(
     eff
 }
 
+/// Expanding-ring repair: the nearest ring g >= 2 whose level+g ancestor
+/// block holds a sector below `target`, not counting our own level+1
+/// parent block (our own block cannot be helped by our growth, and the
+/// sibling half is the ordinary grow check). Returns g and the ancestor
+/// block.
+fn repair_hole(
+    eff: &[u32],
+    home: u32,
+    level: u8,
+    target: u32,
+) -> Option<(u8, (u32, u32))> {
+    if level >= MAX_LEVEL {
+        return None;
+    }
+    let (p1s, p1e) = block(home, level + 1);
+    for g in 2..=(MAX_LEVEL - level) {
+        let (ps, pe) = block(home, level + g);
+        let short = (ps..pe)
+            .filter(|s| !(p1s..p1e).contains(s))
+            .any(|s| eff[s as usize] < target);
+        if short {
+            return Some((g, (ps, pe)));
+        }
+    }
+    None
+}
+
 /// Add one copy to every sector of `[start, end)`.
 fn add_sectors(cov: &mut [u32], start: u32, end: u32) {
     for c in cov
@@ -2001,6 +2061,28 @@ mod tests {
     /// Announcing alongside lower ids: allowed only while the range keeps
     /// the target counting us and every lower-id racer as gone. Higher-id
     /// racers and disjoint ones do not count.
+    #[test]
+    fn repair_hole_finds_the_nearest_ring_outside_the_parent_block() {
+        let full = vec![5u32; NUM_SECTORS as usize];
+        // Nothing short: no hole.
+        assert_eq!(None, repair_hole(&full, 0, 0, 5));
+        // Short in the sibling half (sector 1, inside the level+1 parent
+        // block [0, 2)): the ordinary grow check's job, not a repair.
+        let mut e = full.clone();
+        e[1] = 4;
+        assert_eq!(None, repair_hole(&e, 0, 0, 5));
+        // Short at sector 2: first ring out, block [0, 4).
+        let mut e = full.clone();
+        e[2] = 4;
+        assert_eq!(Some((2, (0, 4))), repair_hole(&e, 0, 0, 5));
+        // Short at sector 300: only the full ring reaches it.
+        let mut e = full.clone();
+        e[300] = 4;
+        assert_eq!(Some((9, (0, NUM_SECTORS))), repair_hole(&e, 0, 0, 5));
+        // Already full: nothing to grow.
+        assert_eq!(None, repair_hole(&e, 0, MAX_LEVEL, 5));
+    }
+
     #[test]
     fn room_alongside_counts_lower_racers_only() {
         let r = 3;

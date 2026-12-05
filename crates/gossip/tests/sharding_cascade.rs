@@ -137,6 +137,8 @@ async fn cascade_run_ordered(
         announce_alongside: alongside,
         coordinated_growth: coordinated_growth(),
         critical_repair: true,
+        expanding_repair: false,
+        repair_stagger: 2.0,
         pinned: false,
         probe_sibling_holders: probe_holders(),
         probe_interval_ms: 1_000,

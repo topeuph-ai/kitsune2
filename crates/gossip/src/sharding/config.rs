@@ -232,6 +232,30 @@ pub struct K2ShardingConfig {
     #[cfg_attr(feature = "schema", schemars(default))]
     pub critical_repair: bool,
 
+    /// Expanding-ring repair (V4 in the polite-shrink simulator).
+    ///
+    /// Growth only ever looks one doubling up (the sibling half), so a
+    /// sector left short after a die-off can sit in nobody's sibling half:
+    /// nobody may grow into it and nobody else has a reason to, and it
+    /// never heals. The small-network clamp only helps when fewer than
+    /// `clamp_min_peers` survive. With this on, an agent also reacts to a
+    /// short sector in its level+g ancestor block (g >= 2), after the
+    /// grow persistence plus `(g - 1) * repair_stagger * lag`, so agents
+    /// nearer the gap move first and the rest stand down once it closes.
+    /// Each repair grows one level; under `coordinated_growth` it is
+    /// announced and re-checked for the ancestor block.
+    ///
+    /// Default: false (under test)
+    #[cfg_attr(feature = "schema", schemars(default))]
+    pub expanding_repair: bool,
+
+    /// Extra persistence per ring of distance for `expanding_repair`, as a
+    /// multiple of the measured lag.
+    ///
+    /// Default: 2.0
+    #[cfg_attr(feature = "schema", schemars(default))]
+    pub repair_stagger: f64,
+
     /// Keep the full arc and never shrink.
     ///
     /// For a machine that should hold everything: a server, or a site's
@@ -287,6 +311,8 @@ impl Default for K2ShardingConfig {
             announce_alongside: true,
             coordinated_growth: false,
             critical_repair: true,
+            expanding_repair: false,
+            repair_stagger: 2.0,
             pinned: false,
             probe_sibling_holders: true,
             probe_interval_ms: 10_000,
@@ -325,6 +351,7 @@ mod tests {
         assert!(c.announce_alongside);
         assert!(!c.coordinated_growth);
         assert!(c.critical_repair);
+        assert!(!c.expanding_repair);
         assert!(!c.pinned);
         assert!(c.probe_sibling_holders);
         assert!(!c.agentinfo_encoding);

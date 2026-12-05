@@ -112,6 +112,8 @@ async fn storm(patient_lowest: bool) {
         coordinated_growth: std::env::var("SHARDING_COORDINATED_GROWTH")
             .is_ok_and(|v| v == "1"),
         critical_repair: true,
+        expanding_repair: false,
+        repair_stagger: 2.0,
         pinned: false,
         probe_sibling_holders: std::env::var("SHARDING_PROBE")
             .map_or(true, |v| v != "0"),

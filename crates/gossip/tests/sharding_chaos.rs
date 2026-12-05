@@ -111,6 +111,8 @@ fn config(wait_ms: u32) -> K2ShardingConfig {
         announce_alongside: true,
         coordinated_growth: coordinated_growth(),
         critical_repair: true,
+        expanding_repair: false,
+        repair_stagger: 2.0,
         pinned: false,
         probe_sibling_holders: probe_holders(),
         probe_interval_ms: 1_000,
