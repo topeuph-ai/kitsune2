@@ -165,6 +165,9 @@ async fn scale() {
             let new: Vec<_> = glog.lock().unwrap()[gi..].to_vec();
             gi += new.len();
             for (agent, msg, f) in new {
+                if !msg.starts_with("sharding: grow cause") {
+                    continue;
+                }
                 let get = |k: &str| {
                     f.iter()
                         .find(|(n, _)| n == k)
@@ -318,6 +321,7 @@ async fn stuck_report(
     cov: &[u32],
     target: u32,
     ev0: usize,
+    gl0: usize,
 ) {
     let first = cov.iter().position(|&c| c < target).unwrap();
     let worst = (0..cov.len()).min_by_key(|&i| cov[i]).unwrap();
@@ -416,6 +420,40 @@ async fn stuck_report(
             dead_marked as f64 / k
         );
     }
+    // Per node: anyone who could grow into the first short sector, or is
+    // partway through a grow (current arc not yet at its target), with its
+    // grow-related events since the kill.
+    let s = first as u32;
+    let glog = grow_log().lock().unwrap().clone();
+    let kill_at = gl0.min(glog.len());
+    for node in live {
+        for a in node.space.local_agent_store().get_all().await.unwrap() {
+            let id = format!("{:?}", a.agent());
+            let cur = sectors(a.get_cur_storage_arc());
+            let tgt = sectors(a.get_tgt_storage_arc());
+            let sib = cur.and_then(|(a0, b0)| {
+                let w = b0 - a0;
+                (w < NUM_SECTORS).then(|| (a0 ^ w, (a0 ^ w) + w))
+            });
+            let could = sib.is_some_and(|(x, y)| x <= s && s < y);
+            let mid = cur != tgt;
+            if !could && !mid {
+                continue;
+            }
+            let mine: Vec<_> = glog[kill_at..]
+                .iter()
+                .filter(|(ag, _, _)| *ag == id)
+                .collect();
+            println!(
+                "  NODE {}: cur {cur:?} tgt {tgt:?} sibling {sib:?} could-grow-into-{s} {could} mid-grow {mid}; {} grow events since kill",
+                &id[..id.len().min(14)],
+                mine.len()
+            );
+            for (_, m, f) in mine.iter().rev().take(4).rev() {
+                println!("      {m} {f:?}");
+            }
+        }
+    }
     let ev = events().lock().unwrap()[ev0..].to_vec();
     let mut hist: std::collections::BTreeMap<String, usize> = Default::default();
     for (_, m) in ev {
@@ -485,6 +523,7 @@ async fn dieoff(
     let live: Vec<_> = survivors.iter().collect();
     let dead_ids: Vec<String> = dead.iter().map(|&i| settled[i].0.clone()).collect();
     let ev0 = events().lock().unwrap().len();
+    let gl0 = grow_log().lock().unwrap().len();
     let start = tokio::time::Instant::now();
     let recover_s: u64 = env("SCALE_RECOVER_S", 300);
     let mut back_at: Option<f64> = None;
@@ -506,7 +545,7 @@ async fn dieoff(
                 cov.iter().sum::<u32>()
             );
             if below > 0 {
-                stuck_report(&live, &dead_ids, &cov, target, ev0).await;
+                stuck_report(&live, &dead_ids, &cov, target, ev0, gl0).await;
             }
             last_report = tokio::time::Instant::now();
         }

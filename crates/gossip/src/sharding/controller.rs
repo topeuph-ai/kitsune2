@@ -835,8 +835,21 @@ impl K2Sharding {
             Recheck::StandDown => {
                 self.grow_intents.remove(agent.agent());
                 ctl.grow_acc = Duration::ZERO;
+                // For diagnosis: what we saw, and which announced growers
+                // overlapping the range made us stand down.
+                let eff = grow_view(cov, live_intents, agent.agent());
+                let others: Vec<_> = live_grows
+                    .iter()
+                    .filter(|(id, i)| {
+                        id != agent.agent() && overlaps(i.vacate, range)
+                    })
+                    .map(|(id, i)| (id.clone(), i.vacate))
+                    .collect();
                 tracing::debug!(
                     agent = ?agent.agent(),
+                    ?range,
+                    seen = min_over(&eff, range.0, range.1),
+                    ?others,
                     "sharding: grow intent stood down, already covered"
                 );
                 if let DhtArc::Arc(start, end) =
@@ -1529,12 +1542,20 @@ fn is_critical(eff: &[u32], range: (u32, u32)) -> bool {
     min_over(eff, range.0, range.1) <= 1
 }
 
-/// The V7 grow re-check, the patient-lowest rule read for growth (as
-/// `DecideJoin` with `Rule = "patient"` in polite-shrink's StaleBand.tla):
-/// every other agent's announced vacate counts as gone and every other
-/// announced grower overlapping `range` as already there. Grow if the
-/// range is still short; otherwise the lowest of several growers waits
-/// while higher ones are racing, and the rest stand down.
+/// The V7 grow re-check: every other agent's announced vacate counts as
+/// gone, and every LOWER-id announced grower overlapping `range` as
+/// already there. Grow if the range is still short; otherwise stand down.
+/// Never wait: this is the simulator's rule (band_sim `_execute_grow`).
+///
+/// It was briefly the patient-lowest rule (count every grower; the lowest
+/// waits while higher ones race), read from `DecideJoin` "patient" in
+/// StaleBand.tla. That rule is about the ceiling, the spec checks safety
+/// only, and it lets each node announce once. On real code it livelocked
+/// after a die-off: higher growers stood down, found the range still
+/// short and re-announced, so the lowest always saw racers and waited for
+/// good (sharding_scale, V7 R5 N50, 40% killed: 2,336 waits, 5 grows in
+/// 180 s, a sector stuck at 3 of 5). Overshoot from this rule costs
+/// storage, never data.
 fn grow_recheck(
     cov: &[u32],
     live_intents: &[(AgentId, ShrinkIntent)],
@@ -1544,19 +1565,13 @@ fn grow_recheck(
     target_redundancy: u32,
 ) -> Recheck {
     let mut eff = grow_view(cov, live_intents, own_id);
-    let (mut lower, mut higher) = (false, false);
     for (id, intent) in live_grows {
-        if id == own_id || !overlaps(intent.vacate, range) {
-            continue;
+        if id < own_id && overlaps(intent.vacate, range) {
+            add_sectors(&mut eff, intent.vacate.0, intent.vacate.1);
         }
-        add_sectors(&mut eff, intent.vacate.0, intent.vacate.1);
-        lower |= id < own_id;
-        higher |= id > own_id;
     }
     if min_over(&eff, range.0, range.1) < target_redundancy {
         Recheck::Proceed
-    } else if higher && !lower {
-        Recheck::Wait
     } else {
         Recheck::StandDown
     }
@@ -2112,11 +2127,9 @@ mod tests {
         assert!(!room_alongside(&thin, &one, &me, (0, 8), r));
     }
 
-    /// The grow re-check (patient lowest, for growth): grow while the range
-    /// is short counting every other announced grower as there; when too
-    /// many are racing, the lowest waits and the others stand down.
+    /// The grow re-check counts lower-id growers only, and never waits.
     #[test]
-    fn grow_recheck_lets_only_the_lowest_grower_take_a_short_range() {
+    fn grow_recheck_counts_lower_growers_only() {
         let r = 3;
         let me = agent(b"mmm");
         let short = vec![r - 1; NUM_SECTORS as usize];
@@ -2127,10 +2140,10 @@ mod tests {
         // One copy short and a lower id growing too: stand down.
         let lower = vec![(agent(b"aaa"), intent((0, 8)))];
         assert_eq!(check(&short, &[], &lower), Recheck::StandDown);
-        // One copy short and only higher ids growing: the lowest waits.
+        // One copy short and only higher ids growing: the lowest goes,
+        // whatever they do (they stand down when they see us).
         let higher = vec![(agent(b"zzz"), intent((0, 8)))];
-        assert_eq!(check(&short, &[], &higher), Recheck::Wait);
-        // A middle grower stands down.
+        assert_eq!(check(&short, &[], &higher), Recheck::Proceed);
         let both = vec![
             (agent(b"aaa"), intent((0, 8))),
             (agent(b"zzz"), intent((0, 8))),
@@ -2138,11 +2151,16 @@ mod tests {
         assert_eq!(check(&short, &[], &both), Recheck::StandDown);
         let disjoint = vec![(agent(b"aaa"), intent((8, 16)))];
         assert_eq!(check(&short, &[], &disjoint), Recheck::Proceed);
-        // Two copies short: two growers both go, a third does not.
+        // Two copies short: the two lowest go, a third does not.
         let two_short = vec![r - 2; NUM_SECTORS as usize];
         assert_eq!(check(&two_short, &[], &higher), Recheck::Proceed);
         assert_eq!(check(&two_short, &[], &lower), Recheck::Proceed);
-        assert_eq!(check(&two_short, &[], &both), Recheck::StandDown);
+        assert_eq!(check(&two_short, &[], &both), Recheck::Proceed);
+        let two_lower = vec![
+            (agent(b"aaa"), intent((0, 8))),
+            (agent(b"bbb"), intent((0, 8))),
+        ];
+        assert_eq!(check(&two_short, &[], &two_lower), Recheck::StandDown);
         // At the target there is nothing to repair...
         let full = vec![r; NUM_SECTORS as usize];
         assert_eq!(check(&full, &[], &[]), Recheck::StandDown);

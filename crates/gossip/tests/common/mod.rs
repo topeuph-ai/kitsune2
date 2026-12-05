@@ -115,7 +115,7 @@ impl<S: tracing::Subscriber> Layer<S> for Recorder {
         }
         let mut f = Fields::default();
         event.record(&mut f);
-        if f.message.starts_with("sharding: grow cause") {
+        if f.message.contains("grow") || f.message.contains("repair") {
             grow_log()
                 .lock()
                 .unwrap()
