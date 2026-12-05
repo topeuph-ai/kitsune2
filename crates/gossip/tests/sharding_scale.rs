@@ -11,7 +11,12 @@
 //!
 //! Ignored: run by hand.
 //!   SCALE_NODES (default 50), SCALE_RULE = default | v7 (default "default"),
-//!   SCALE_TARGET (default 3), SCALE_DEADLINE_S (default 900)
+//!   SCALE_TARGET (default 3), SCALE_DEADLINE_S (default 900),
+//!   SCALE_KILL_PCT (default 0: no die-off). With SCALE_KILL_PCT > 0, after
+//!   settling: estimate over 10,000 random draws how often killing that
+//!   share of nodes leaves a sector with no live holder (the simulator's
+//!   loss measure), then kill one random set for real and watch recovery
+//!   for SCALE_RECOVER_S (default 300) seconds.
 //!
 //! Prints progress every 30 s and a summary line. Asserts nothing about
 //! speed; fails only if a sector drops below the target after every sector
@@ -268,6 +273,135 @@ async fn scale() {
     report_tracks(&rule, &track);
     report_grows(&rule, target, &grows_seen);
     assert_eq!(dips, 0, "coverage fell below the target with no deaths");
+    drop(nodes);
+
+    let kill_pct: u32 = env("SCALE_KILL_PCT", 0);
+    if kill_pct > 0 {
+        dieoff(&rule, target, kill_pct, &final_view, harnesses).await;
+    }
+}
+
+/// Small deterministic-enough RNG from fresh random bytes (xorshift).
+struct Rng(u64);
+impl Rng {
+    fn new() -> Self {
+        let b = kitsune2_test_utils::random_bytes(8);
+        Rng(u64::from_le_bytes(b[..8].try_into().unwrap()) | 1)
+    }
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    /// k distinct indices out of 0..n.
+    fn pick(&mut self, n: usize, k: usize) -> Vec<usize> {
+        let mut idx: Vec<usize> = (0..n).collect();
+        for i in 0..k {
+            let j = i + (self.next() as usize) % (n - i);
+            idx.swap(i, j);
+        }
+        idx.truncate(k);
+        idx
+    }
+}
+
+/// Sectors left with no holder when the agents at `dead` are gone.
+fn orphaned(view: &[AgentView], dead: &[usize]) -> usize {
+    let mut cov = vec![0u32; NUM_SECTORS as usize];
+    for (i, (_, _, r)) in view.iter().enumerate() {
+        if dead.contains(&i) {
+            continue;
+        }
+        if let Some((s, e)) = r {
+            for c in &mut cov[*s as usize..*e as usize] {
+                *c += 1;
+            }
+        }
+    }
+    cov.iter().filter(|&&c| c == 0).count()
+}
+
+async fn dieoff(
+    rule: &str,
+    target: u32,
+    kill_pct: u32,
+    settled: &[AgentView],
+    harnesses: Vec<kitsune2_gossip::harness::K2GossipFunctionalTestHarness>,
+) {
+    let n = harnesses.len();
+    let k = (n * kill_pct as usize).div_ceil(100);
+    let mut rng = Rng::new();
+    // (1) The simulator's measure, on the settled layout. `settled` is in
+    // node order (one agent per node), as `agents()` builds it.
+    let draws = 10_000;
+    let mut lossy = 0;
+    let mut orphan_sum = 0;
+    for _ in 0..draws {
+        let o = orphaned(settled, &rng.pick(n, k));
+        if o > 0 {
+            lossy += 1;
+            orphan_sum += o;
+        }
+    }
+    let stored: u32 = settled
+        .iter()
+        .map(|(_, _, r)| r.map_or(0, |(s, e)| e - s))
+        .sum();
+    println!(
+        "DIEOFF {rule} N={n} R={target}: killing {k} of {n} at random leaves \
+         a sector with no holder in {:.1}% of {draws} draws (mean {:.1} \
+         sectors when it does); stored {stored}",
+        100.0 * lossy as f64 / draws as f64,
+        if lossy > 0 { orphan_sum as f64 / lossy as f64 } else { 0.0 }
+    );
+
+    // (2) One real die-off: drop k random nodes, watch the survivors.
+    let dead = rng.pick(n, k);
+    let lost_now = orphaned(settled, &dead);
+    let survivors: Vec<_> = harnesses
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, h)| (!dead.contains(&i)).then_some(h))
+        .collect();
+    let live: Vec<_> = survivors.iter().collect();
+    let start = tokio::time::Instant::now();
+    let recover_s: u64 = env("SCALE_RECOVER_S", 300);
+    let mut back_at: Option<f64> = None;
+    let mut worst_zero = 0usize;
+    let mut last_report = start;
+    loop {
+        let view = agents(&live).await;
+        let cov = coverage(&view);
+        let zero = cov.iter().filter(|&&c| c == 0).count();
+        let below = cov.iter().filter(|&&c| c < target).count();
+        worst_zero = worst_zero.max(zero);
+        if below == 0 && back_at.is_none() {
+            back_at = Some(start.elapsed().as_secs_f64());
+        }
+        if last_report.elapsed() >= Duration::from_secs(30) {
+            println!(
+                "  after kill t={:>4.0}s: below R {below}, no holder {zero}, copies {}",
+                start.elapsed().as_secs_f64(),
+                cov.iter().sum::<u32>()
+            );
+            last_report = tokio::time::Instant::now();
+        }
+        if back_at.is_some() || start.elapsed() >= Duration::from_secs(recover_s) {
+            let (top, med, max) = concentration(&view);
+            println!(
+                "DIEOFF {rule} N={n} R={target}: real kill of {k}: sectors with no \
+                 holder at the kill {lost_now}, worst afterwards {worst_zero}; \
+                 back at R everywhere: {}; copies {}, below R {below}, top10% {:.0}%, \
+                 median {med}, busiest {max}",
+                back_at.map_or(format!("no, after {recover_s}s"), |t| format!("{t:.0}s")),
+                cov.iter().sum::<u32>(),
+                100.0 * top
+            );
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
 }
 
 #[derive(Clone)]
