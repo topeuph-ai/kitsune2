@@ -128,6 +128,13 @@ async fn scale() {
     let mut last = Vec::new();
     let mut stable_since = start;
     let mut next_report = start + Duration::from_secs(30);
+    // Each node's own lag estimate (as controller.rs lag_estimate computes
+    // it), summed over one-second samples until the run settles.
+    let mut lag_sum = vec![0.0f64; nodes.len()];
+    let mut lag_n = 0usize;
+    let mut next_lag = start;
+    // Each node's arc width over time: (seconds, sectors) at every change.
+    let mut track: Vec<Vec<(f64, u32)>> = vec![Vec::new(); nodes.len()];
     let count = |what: &str| {
         events
             .lock()
@@ -153,6 +160,20 @@ async fn scale() {
             None => {}
         }
         let t = tokio::time::Instant::now();
+        if t >= next_lag {
+            let secs = start.elapsed().as_secs_f64();
+            for (i, node) in nodes.iter().enumerate() {
+                lag_sum[i] += node_lag(node).await;
+                for agent in node.space.local_agent_store().get_all().await.unwrap() {
+                    let w = sectors(agent.get_cur_storage_arc()).map_or(0, |(s, e)| e - s);
+                    if track[i].last().map(|x| x.1) != Some(w) {
+                        track[i].push((secs, w));
+                    }
+                }
+            }
+            lag_n += 1;
+            next_lag += Duration::from_secs(1);
+        }
         if cov != last {
             last = cov.clone();
             stable_since = t;
@@ -206,8 +227,58 @@ async fn scale() {
         count(STOOD_DOWN),
         count(GREW) + count(GROW_EXECUTED) + count(CRITICAL_REPAIR),
     );
-    id_effect(&nodes, &rule).await;
+    let lag: Vec<f64> = lag_sum.iter().map(|s| s / lag_n.max(1) as f64).collect();
+    id_effect(&nodes, &rule, &lag).await;
+    report_tracks(&rule, &track);
     assert_eq!(dips, 0, "coverage fell below the target with no deaths");
+}
+
+/// Did the biggest nodes never shrink, or shrink and grow back? Prints
+/// every node that ends at 256+ sectors with its full width history, and
+/// counts, over all nodes, how many ever grew after shrinking.
+fn report_tracks(rule: &str, track: &[Vec<(f64, u32)>]) {
+    // A grow is a widening from a non-empty arc (joining, 0 -> full, is not).
+    let regrew = |t: &Vec<(f64, u32)>| t.windows(2).any(|w| w[0].1 > 0 && w[1].1 > w[0].1);
+    let full = NUM_SECTORS;
+    let never_left = track
+        .iter()
+        .filter(|t| !t.is_empty() && t.iter().all(|x| x.1 == full))
+        .count();
+    println!(
+        "TRACK {rule}: nodes that never left the full ring {never_left};          nodes that grew at some point {}",
+        track.iter().filter(|t| regrew(t)).count()
+    );
+    for (i, t) in track.iter().enumerate() {
+        if t.last().map_or(false, |x| x.1 >= full / 2) {
+            println!(
+                "TRACK {rule}: node {i} ends at {}; history {:?}",
+                t.last().unwrap().1,
+                t.iter().map(|(s, w)| format!("{s:.0}s:{w}")).collect::<Vec<_>>()
+            );
+        }
+    }
+}
+
+/// One node's lag estimate in seconds, as controller.rs `lag_estimate`
+/// computes it: the 90th percentile of time since the last completed
+/// gossip round with each peer, clamped to the test's 0.25-2 s.
+async fn node_lag(node: &kitsune2_gossip::harness::K2GossipFunctionalTestHarness) -> f64 {
+    let now = kitsune2_api::Timestamp::now();
+    let mut st = Vec::new();
+    for peer in node.space.peer_store().get_all().await.unwrap() {
+        if peer.is_tombstone {
+            continue;
+        }
+        let Some(url) = peer.url.clone() else { continue };
+        if let Ok(Some(ts)) = node.peer_meta_store.last_gossip_timestamp(url).await {
+            st.push((now.as_micros() - ts.as_micros()) as f64 / 1e6);
+        }
+    }
+    if st.is_empty() {
+        return 2.0;
+    }
+    st.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    st[((st.len() * 9) / 10).min(st.len() - 1)].clamp(0.25, 2.0)
 }
 
 /// Ranks 0..n with ties averaged (for Spearman).
@@ -247,7 +318,11 @@ fn spearman(x: &[f64], y: &[f64]) -> f64 {
 /// polite-shrink simulator found that this leaves the HIGH ids big
 /// (results/pileup_log.md). Prints the rank correlation of final sectors
 /// with the id's place in that order, and each agent's size in id order.
-async fn id_effect(nodes: &[&kitsune2_gossip::harness::K2GossipFunctionalTestHarness], rule: &str) {
+async fn id_effect(
+    nodes: &[&kitsune2_gossip::harness::K2GossipFunctionalTestHarness],
+    rule: &str,
+    lag: &[f64],
+) {
     let mut v = Vec::new();
     for node in nodes {
         for agent in node.space.local_agent_store().get_all().await.unwrap() {
@@ -255,6 +330,15 @@ async fn id_effect(nodes: &[&kitsune2_gossip::harness::K2GossipFunctionalTestHar
             v.push((agent.agent().clone(), agent.agent().loc(), w));
         }
     }
+    let w: Vec<f64> = v.iter().map(|x| x.2 as f64).collect();
+    let (lo, hi) = lag.iter().fold((f64::MAX, 0.0f64), |(a, b), &x| (a.min(x), b.max(x)));
+    let mut by: Vec<(f64, u32)> = lag.iter().copied().zip(v.iter().map(|x| x.2)).collect();
+    by.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+    println!(
+        "LAG {rule}: final sectors vs the node's mean lag estimate rho {:+.2}          (lag {lo:.2}-{hi:.2} s); (lag s, sectors) slowest last: {:?}",
+        spearman(lag, &w),
+        by.iter().map(|(l, s)| (format!("{l:.2}"), *s)).collect::<Vec<_>>()
+    );
     v.sort_by(|a, b| a.0.cmp(&b.0));
     let order: Vec<f64> = (0..v.len()).map(|i| i as f64).collect();
     let loc: Vec<f64> = v.iter().map(|x| x.1 as f64).collect();
