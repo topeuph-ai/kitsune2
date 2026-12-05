@@ -306,6 +306,122 @@ impl Rng {
     }
 }
 
+/// Why is a sector still below R? For the first and the worst such
+/// sector: true copies, and how each survivor sees it (copies counted from
+/// its peer store, dead agents among them, dead agents it has marked
+/// unresponsive). Plus every sharding event since the kill.
+async fn stuck_report(
+    live: &[&kitsune2_gossip::harness::K2GossipFunctionalTestHarness],
+    dead_ids: &[String],
+    cov: &[u32],
+    target: u32,
+    ev0: usize,
+) {
+    let first = cov.iter().position(|&c| c < target).unwrap();
+    let worst = (0..cov.len()).min_by_key(|&i| cov[i]).unwrap();
+    for s in [first, worst] {
+        let mut seen = Vec::new();
+        let (mut dead_counted, mut dead_marked, mut dead_known) = (0, 0, 0);
+        for node in live {
+            let mut n = 0;
+            for p in node.space.peer_store().get_all().await.unwrap() {
+                if p.is_tombstone {
+                    continue;
+                }
+                let covers = sectors(p.storage_arc)
+                    .is_some_and(|(a, b)| a <= s as u32 && (s as u32) < b);
+                let is_dead = dead_ids.contains(&format!("{:?}", p.agent));
+                if is_dead {
+                    dead_known += 1;
+                    if let Some(url) = p.url.clone() {
+                        if let Ok(Some(_)) =
+                            node.peer_meta_store.get_unresponsive(url).await
+                        {
+                            dead_marked += 1;
+                        }
+                    }
+                }
+                if covers {
+                    n += 1;
+                    if is_dead {
+                        dead_counted += 1;
+                    }
+                }
+            }
+            seen.push(n);
+        }
+        // Who could grow into sector s (their sibling half contains it),
+        // and does anyone mark the dead holders of s?
+        let mut growers = 0;
+        let mut growers_marked = 0;
+        let mut dead_holders: Vec<(String, kitsune2_api::Url)> = Vec::new();
+        for node in live {
+            for p in node.space.peer_store().get_all().await.unwrap() {
+                let id = format!("{:?}", p.agent);
+                if dead_ids.contains(&id)
+                    && sectors(p.storage_arc).is_some_and(|(a, b)| a <= s as u32 && (s as u32) < b)
+                    && !dead_holders.iter().any(|(d, _)| *d == id)
+                {
+                    if let Some(u) = p.url.clone() {
+                        dead_holders.push((id, u));
+                    }
+                }
+            }
+        }
+        let mut marked_by = vec![0usize; dead_holders.len()];
+        for node in live {
+            let mut sib = None;
+            for a in node.space.local_agent_store().get_all().await.unwrap() {
+                if let Some((a0, b0)) = sectors(a.get_cur_storage_arc()) {
+                    let w = b0 - a0;
+                    if w < NUM_SECTORS {
+                        let s0 = a0 ^ w;
+                        sib = Some((s0, s0 + w));
+                    }
+                }
+            }
+            let could_grow = sib.is_some_and(|(a, b)| a <= s as u32 && (s as u32) < b);
+            if could_grow {
+                growers += 1;
+            }
+            let mut all = true;
+            for (j, (_, u)) in dead_holders.iter().enumerate() {
+                let m = matches!(node.peer_meta_store.get_unresponsive(u.clone()).await, Ok(Some(_)));
+                if m {
+                    marked_by[j] += 1;
+                } else {
+                    all = false;
+                }
+            }
+            if could_grow && all {
+                growers_marked += 1;
+            }
+        }
+        println!(
+            "  STUCK sector {s}: survivors whose sibling half contains it {growers}              (of which marked every dead holder {growers_marked}); dead holders {},              each marked by how many of {} survivors: {marked_by:?}",
+            dead_holders.len(),
+            live.len()
+        );
+        let k = live.len() as f64;
+        println!(
+            "  STUCK sector {s}: true copies {}; survivors see {:.1} on average              (min {}, max {}), of which dead {:.1}; dead peers still in a              survivor's store {:.1}, marked unresponsive {:.1}",
+            cov[s],
+            seen.iter().sum::<u32>() as f64 / k,
+            seen.iter().min().unwrap(),
+            seen.iter().max().unwrap(),
+            dead_counted as f64 / k,
+            dead_known as f64 / k,
+            dead_marked as f64 / k
+        );
+    }
+    let ev = events().lock().unwrap()[ev0..].to_vec();
+    let mut hist: std::collections::BTreeMap<String, usize> = Default::default();
+    for (_, m) in ev {
+        *hist.entry(m).or_default() += 1;
+    }
+    println!("  STUCK events since kill: {hist:?}");
+}
+
 /// Sectors left with no holder when the agents at `dead` are gone.
 fn orphaned(view: &[AgentView], dead: &[usize]) -> usize {
     let mut cov = vec![0u32; NUM_SECTORS as usize];
@@ -365,6 +481,8 @@ async fn dieoff(
         .filter_map(|(i, h)| (!dead.contains(&i)).then_some(h))
         .collect();
     let live: Vec<_> = survivors.iter().collect();
+    let dead_ids: Vec<String> = dead.iter().map(|&i| settled[i].0.clone()).collect();
+    let ev0 = events().lock().unwrap().len();
     let start = tokio::time::Instant::now();
     let recover_s: u64 = env("SCALE_RECOVER_S", 300);
     let mut back_at: Option<f64> = None;
@@ -385,6 +503,9 @@ async fn dieoff(
                 start.elapsed().as_secs_f64(),
                 cov.iter().sum::<u32>()
             );
+            if below > 0 {
+                stuck_report(&live, &dead_ids, &cov, target, ev0).await;
+            }
             last_report = tokio::time::Instant::now();
         }
         if back_at.is_some() || start.elapsed() >= Duration::from_secs(recover_s) {
