@@ -77,6 +77,15 @@ pub fn events() -> Events {
         .clone()
 }
 
+/// Grow-cause events with their fields, for sharding_scale.rs:
+/// (agent, message, [(field, value)]), in arrival order.
+pub type GrowLog = Arc<Mutex<Vec<(String, String, Vec<(String, String)>)>>>;
+
+pub fn grow_log() -> GrowLog {
+    static LOG: OnceLock<GrowLog> = OnceLock::new();
+    LOG.get_or_init(GrowLog::default).clone()
+}
+
 pub struct Recorder(Events);
 
 impl<S: tracing::Subscriber> Layer<S> for Recorder {
@@ -89,6 +98,7 @@ impl<S: tracing::Subscriber> Layer<S> for Recorder {
         struct Fields {
             agent: String,
             message: String,
+            rest: Vec<(String, String)>,
         }
         impl tracing::field::Visit for Fields {
             fn record_debug(
@@ -99,12 +109,18 @@ impl<S: tracing::Subscriber> Layer<S> for Recorder {
                 match field.name() {
                     "agent" => self.agent = format!("{value:?}"),
                     "message" => self.message = format!("{value:?}"),
-                    _ => {}
+                    other => self.rest.push((other.into(), format!("{value:?}"))),
                 }
             }
         }
         let mut f = Fields::default();
         event.record(&mut f);
+        if f.message.starts_with("sharding: grow cause") {
+            grow_log()
+                .lock()
+                .unwrap()
+                .push((f.agent.clone(), f.message.clone(), f.rest));
+        }
         self.0.lock().unwrap().push((f.agent, f.message));
     }
 }

@@ -135,6 +135,12 @@ async fn scale() {
     let mut next_lag = start;
     // Each node's arc width over time: (seconds, sectors) at every change.
     let mut track: Vec<Vec<(f64, u32)>> = vec![Vec::new(); nodes.len()];
+    // Every grow decision: what the node saw, and true coverage of the
+    // same range (without the grower) then and 5 s later.
+    let glog = grow_log();
+    glog.lock().unwrap().clear();
+    let mut gi = 0usize;
+    let mut grows_seen: Vec<GrowCheck> = Vec::new();
     let count = |what: &str| {
         events
             .lock()
@@ -147,6 +153,36 @@ async fn scale() {
         let now = agents(&nodes).await;
         let cov = coverage(&now);
         let min = *cov.iter().min().unwrap();
+        {
+            let secs = start.elapsed().as_secs_f64();
+            let new: Vec<_> = glog.lock().unwrap()[gi..].to_vec();
+            gi += new.len();
+            for (agent, msg, f) in new {
+                let get = |k: &str| {
+                    f.iter()
+                        .find(|(n, _)| n == k)
+                        .and_then(|(_, v)| v.parse::<u32>().ok())
+                        .unwrap_or(0)
+                };
+                let (ws, we) = (get("ws"), get("we"));
+                grows_seen.push(GrowCheck {
+                    at: secs,
+                    agent: agent.clone(),
+                    anticipatory: msg.contains("announced vacates"),
+                    range: (ws, we),
+                    seen: get("seen"),
+                    after_vacates: get("after_vacates"),
+                    vacates: get("vacates"),
+                    true_now: true_min(&now, &agent, (ws, we)),
+                    true_later: None,
+                });
+            }
+            for g in grows_seen.iter_mut() {
+                if g.true_later.is_none() && secs - g.at >= 5.0 {
+                    g.true_later = Some(true_min(&now, &g.agent, g.range));
+                }
+            }
+        }
         match armed_at {
             Some(_) => {
                 if min < target {
@@ -230,7 +266,74 @@ async fn scale() {
     let lag: Vec<f64> = lag_sum.iter().map(|s| s / lag_n.max(1) as f64).collect();
     id_effect(&nodes, &rule, &lag).await;
     report_tracks(&rule, &track);
+    report_grows(&rule, target, &grows_seen);
     assert_eq!(dips, 0, "coverage fell below the target with no deaths");
+}
+
+#[derive(Clone)]
+struct GrowCheck {
+    at: f64,
+    agent: String,
+    anticipatory: bool,
+    range: (u32, u32),
+    seen: u32,
+    after_vacates: u32,
+    vacates: u32,
+    true_now: u32,
+    true_later: Option<u32>,
+}
+
+/// Fewest copies over `range` among every agent except `skip`.
+fn true_min(view: &[AgentView], skip: &str, range: (u32, u32)) -> u32 {
+    let mut cov = vec![0u32; NUM_SECTORS as usize];
+    for (id, _, r) in view {
+        if id == skip {
+            continue;
+        }
+        if let Some((s, e)) = r {
+            for c in &mut cov[*s as usize..*e as usize] {
+                *c += 1;
+            }
+        }
+    }
+    cov[range.0 as usize..range.1 as usize]
+        .iter()
+        .copied()
+        .min()
+        .unwrap_or(0)
+}
+
+/// Were the grows needed? For each grow cause: how many, and how many
+/// found the range truly short (below R without the grower) at the time
+/// and 5 s later.
+fn report_grows(rule: &str, r: u32, g: &[GrowCheck]) {
+    for (label, ant) in [("declared short", false), ("short only after announced vacates", true)] {
+        let c: Vec<_> = g.iter().filter(|x| x.anticipatory == ant).collect();
+        if c.is_empty() {
+            println!("GROWS {rule}: {label}: 0");
+            continue;
+        }
+        let n = c.len() as f64;
+        let mean = |f: &dyn Fn(&GrowCheck) -> u32| c.iter().map(|x| f(x) as f64).sum::<f64>() / n;
+        println!(
+            "GROWS {rule}: {label}: {} grows; truly short then {}, 5 s later {}              (of {} checked); mean copies seen {:.1}, after vacates {:.1},              vacates {:.1}, true then {:.1}",
+            c.len(),
+            c.iter().filter(|x| x.true_now < r).count(),
+            c.iter().filter(|x| x.true_later.is_some_and(|t| t < r)).count(),
+            c.iter().filter(|x| x.true_later.is_some()).count(),
+            mean(&|x| x.seen),
+            mean(&|x| x.after_vacates),
+            mean(&|x| x.vacates),
+            mean(&|x| x.true_now),
+        );
+    }
+    for x in g.iter().take(12) {
+        println!(
+            "GROWS {rule}: t={:.0}s range {:?} ({} sectors) seen {} after vacates {}              ({} vacates) true then {} later {:?}",
+            x.at, x.range, x.range.1 - x.range.0, x.seen, x.after_vacates,
+            x.vacates, x.true_now, x.true_later
+        );
+    }
 }
 
 /// Did the biggest nodes never shrink, or shrink and grow back? Prints

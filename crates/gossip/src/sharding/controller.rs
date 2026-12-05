@@ -533,6 +533,9 @@ impl K2Sharding {
         // before announced vacates are subtracted. Only used to label the
         // grow decision in the logs.
         let mut grow_short_without_intents = false;
+        // For the grow-cause log: (start, end, min declared copies, min
+        // after announced vacates, announced vacates overlapping).
+        let mut grow_seen = (0u32, 0u32, 0u32, 0u32, 0usize);
         if ctl.declared_level < MAX_LEVEL {
             let mut eff = grow_cov.clone();
             for (id, intent) in live_intents {
@@ -548,6 +551,18 @@ impl K2Sharding {
             grow_cond = min_over(&eff, ws, we) < cfg.target_redundancy;
             grow_short_without_intents =
                 min_over(&grow_cov, ws, we) < cfg.target_redundancy;
+            grow_seen = (
+                ws,
+                we,
+                min_over(&grow_cov, ws, we),
+                min_over(&eff, ws, we),
+                live_intents
+                    .iter()
+                    .filter(|(id, i)| {
+                        id != agent.agent() && overlaps(i.vacate, (ws, we))
+                    })
+                    .count(),
+            );
         }
 
         // Shrink check: does the half we would drop stay strictly above
@@ -577,11 +592,21 @@ impl K2Sharding {
             if grow_short_without_intents {
                 tracing::debug!(
                     agent = ?agent.agent(),
+                    ws = grow_seen.0,
+                    we = grow_seen.1,
+                    seen = grow_seen.2,
+                    after_vacates = grow_seen.3,
+                    vacates = grow_seen.4,
                     "sharding: grow cause: sibling half short"
                 );
             } else {
                 tracing::debug!(
                     agent = ?agent.agent(),
+                    ws = grow_seen.0,
+                    we = grow_seen.1,
+                    seen = grow_seen.2,
+                    after_vacates = grow_seen.3,
+                    vacates = grow_seen.4,
                     "sharding: grow cause: announced vacates only"
                 );
             }
