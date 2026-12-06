@@ -45,6 +45,9 @@ pub const GROW_STOOD_DOWN: &str =
     "sharding: grow intent stood down, already covered";
 pub const GROW_WITHDRAWAL_APPLIED: &str =
     "sharding: applied a grow withdrawal from its sender";
+pub const GROW_WAITED: &str = "sharding: lowest grower waiting at re-check";
+pub const CRITICAL_WHILE_PENDING: &str =
+    "sharding: critical repair while a grow was pending";
 pub const CRITICAL_REPAIR: &str = "sharding: critical repair, growing at once";
 
 /// Whether the functional tests probe sibling-half holders: on unless
@@ -74,6 +77,15 @@ pub fn events() -> Events {
         .clone()
 }
 
+/// Grow-cause events with their fields, for sharding_scale.rs:
+/// (agent, message, [(field, value)]), in arrival order.
+pub type GrowLog = Arc<Mutex<Vec<(String, String, Vec<(String, String)>)>>>;
+
+pub fn grow_log() -> GrowLog {
+    static LOG: OnceLock<GrowLog> = OnceLock::new();
+    LOG.get_or_init(GrowLog::default).clone()
+}
+
 pub struct Recorder(Events);
 
 impl<S: tracing::Subscriber> Layer<S> for Recorder {
@@ -86,6 +98,7 @@ impl<S: tracing::Subscriber> Layer<S> for Recorder {
         struct Fields {
             agent: String,
             message: String,
+            rest: Vec<(String, String)>,
         }
         impl tracing::field::Visit for Fields {
             fn record_debug(
@@ -96,12 +109,25 @@ impl<S: tracing::Subscriber> Layer<S> for Recorder {
                 match field.name() {
                     "agent" => self.agent = format!("{value:?}"),
                     "message" => self.message = format!("{value:?}"),
-                    _ => {}
+                    other => {
+                        self.rest.push((other.into(), format!("{value:?}")))
+                    }
                 }
             }
         }
         let mut f = Fields::default();
         event.record(&mut f);
+        if f.message.contains("grow")
+            || f.message.contains("repair")
+            || f.message.contains("sync")
+            || f.message.contains("shrink view")
+        {
+            grow_log().lock().unwrap().push((
+                f.agent.clone(),
+                f.message.clone(),
+                f.rest,
+            ));
+        }
         self.0.lock().unwrap().push((f.agent, f.message));
     }
 }

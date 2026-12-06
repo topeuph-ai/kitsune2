@@ -1,0 +1,927 @@
+//! Scale test: many nodes shard down from full arcs over real gossip on the
+//! in-memory transport. The other functional tests use at most 16 nodes.
+//!
+//! Two questions, from the polite-shrink simulator:
+//! - does the rule still settle, and stay at or above the target once it
+//!   gets there, with 50+ nodes?
+//! - does the kitsune2 default (V6 + `announce_alongside`) end up with a
+//!   few agents holding most of the ring and most holding almost nothing?
+//!   The simulator says the busiest 10% hold about 90% at 200 nodes. V7
+//!   (`coordinated_growth`) should spread it out more.
+//!
+//! Ignored: run by hand.
+//!   SCALE_NODES (default 50), SCALE_RULE = default | v7 (default "default"),
+//!   SCALE_TARGET (default 3), SCALE_DEADLINE_S (default 900),
+//!   SCALE_KILL_PCT (default 0: no die-off). With SCALE_KILL_PCT > 0, after
+//!   settling: estimate over 10,000 random draws how often killing that
+//!   share of nodes leaves a sector with no live holder (the simulator's
+//!   loss measure), then kill one random set for real and watch recovery
+//!   for SCALE_RECOVER_S (default 300) seconds. SCALE_KILL2_PCT (default
+//!   0) adds a second wave: that share of the original nodes, killed from
+//!   the survivors SCALE_KILL2_AFTER_S (default 30) seconds after the first.
+//!
+//! Prints progress every 30 s and a summary line. Asserts nothing about
+//! speed; fails only if a sector drops below the target after every sector
+//! first reached it, with no peer deaths.
+#![cfg(feature = "sharding")]
+
+mod common;
+
+use common::*;
+use kitsune2_api::{AgentInfoSigned, DhtArc};
+use kitsune2_gossip::harness::K2GossipFunctionalTestFactory;
+use kitsune2_gossip::{K2GossipConfig, K2ShardingConfig};
+use kitsune2_test_utils::space::TEST_SPACE_ID;
+use std::sync::Arc;
+use std::time::Duration;
+
+const SETTLE: Duration = Duration::from_secs(15);
+
+fn env<T: std::str::FromStr>(key: &str, default: T) -> T {
+    std::env::var(key)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
+fn config(target: u32, v7: bool) -> K2ShardingConfig {
+    K2ShardingConfig {
+        target_redundancy: target,
+        clamp_min_peers: 2,
+        check_interval_ms: 100,
+        grow_persistence: 1.0,
+        shrink_persistence: 4.0,
+        intent_wait: 2.5,
+        intent_min_wait_ms: 1_000,
+        lag_floor_ms: 250,
+        lag_ceiling_ms: 2_000,
+        agentinfo_encoding: false,
+        patient_lowest: true,
+        withdraw_on_stand_down: true,
+        require_recent_contact: recent_contact(),
+        forgive_returned: true,
+        announce_alongside: true,
+        coordinated_growth: v7,
+        critical_repair: true,
+        expanding_repair: std::env::var("SCALE_REPAIR").is_ok_and(|v| v == "1"),
+        repair_stagger: 2.0,
+        pinned: false,
+        probe_sibling_holders: probe_holders(),
+        probe_interval_ms: 1_000,
+    }
+}
+
+/// How the ring is shared out: (share held by the busiest 10% of agents,
+/// median sectors per agent, most sectors held by one agent).
+fn concentration(agents: &[AgentView]) -> (f64, u32, u32) {
+    let mut w: Vec<u32> = agents
+        .iter()
+        .map(|(_, _, r)| r.map_or(0, |(s, e)| e - s))
+        .collect();
+    w.sort_unstable_by(|a, b| b.cmp(a));
+    let total: u32 = w.iter().sum();
+    let top = w.len().div_ceil(10);
+    let top_sum: u32 = w[..top].iter().sum();
+    let median = w[w.len() / 2];
+    (top_sum as f64 / total.max(1) as f64, median, w[0])
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "scale test, run by hand"]
+async fn scale() {
+    let _serial = SERIAL.lock().await;
+    let n: usize = env("SCALE_NODES", 50);
+    let target: u32 = env("SCALE_TARGET", 3);
+    let deadline_s: u64 = env("SCALE_DEADLINE_S", 900);
+    let rule = std::env::var("SCALE_RULE").unwrap_or("default".into());
+    let v7 = rule == "v7";
+    let events = events();
+    events.lock().unwrap().clear();
+
+    let t_setup = std::time::Instant::now();
+    let factory = K2GossipFunctionalTestFactory::create(
+        TEST_SPACE_ID,
+        true,
+        Some(K2GossipConfig {
+            initiate_interval_ms: 250,
+            min_initiate_interval_ms: 250,
+            initial_initiate_interval_ms: 100,
+            initiate_jitter_ms: 100,
+            ..Default::default()
+        }),
+    )
+    .await
+    .with_sharding_config(config(target, v7));
+    let mut harnesses = Vec::new();
+    let mut infos: Vec<Arc<AgentInfoSigned>> = Vec::new();
+    for _ in 0..n {
+        let node = factory.new_instance().await;
+        seed_ops(&node).await;
+        infos.push(node.join_local_agent(DhtArc::FULL).await);
+        harnesses.push(node);
+    }
+    for node in &harnesses {
+        node.space.peer_store().insert(infos.clone()).await.unwrap();
+    }
+    let nodes: Vec<_> = harnesses.iter().collect();
+    println!(
+        "{rule} N={n} R={target}: {n} nodes up in {:.1}s",
+        t_setup.elapsed().as_secs_f64()
+    );
+
+    let start = tokio::time::Instant::now();
+    let deadline = start + Duration::from_secs(deadline_s);
+    let mut armed_at: Option<f64> = None;
+    let mut dips = 0usize;
+    let mut worst = u32::MAX;
+    let mut last = Vec::new();
+    let mut stable_since = start;
+    let mut next_report = start + Duration::from_secs(30);
+    // Each node's own lag estimate (as controller.rs lag_estimate computes
+    // it), summed over one-second samples until the run settles.
+    let mut lag_sum = vec![0.0f64; nodes.len()];
+    let mut lag_n = 0usize;
+    let mut next_lag = start;
+    // Each node's arc width over time: (seconds, sectors) at every change.
+    let mut track: Vec<Vec<(f64, u32)>> = vec![Vec::new(); nodes.len()];
+    // Every grow decision: what the node saw, and true coverage of the
+    // same range (without the grower) then and 5 s later.
+    let glog = grow_log();
+    glog.lock().unwrap().clear();
+    let mut gi = 0usize;
+    let mut grows_seen: Vec<GrowCheck> = Vec::new();
+    let count = |what: &str| {
+        events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, m)| m == what)
+            .count()
+    };
+    let (settled, final_view) = loop {
+        let now = agents(&nodes).await;
+        let cov = coverage(&now);
+        let min = *cov.iter().min().unwrap();
+        {
+            let secs = start.elapsed().as_secs_f64();
+            let new: Vec<_> = glog.lock().unwrap()[gi..].to_vec();
+            gi += new.len();
+            for (agent, msg, f) in new {
+                if !msg.starts_with("sharding: grow cause") {
+                    continue;
+                }
+                let get = |k: &str| {
+                    f.iter()
+                        .find(|(n, _)| n == k)
+                        .and_then(|(_, v)| v.parse::<u32>().ok())
+                        .unwrap_or(0)
+                };
+                let (ws, we) = (get("ws"), get("we"));
+                grows_seen.push(GrowCheck {
+                    at: secs,
+                    agent: agent.clone(),
+                    anticipatory: msg.contains("announced vacates"),
+                    range: (ws, we),
+                    seen: get("seen"),
+                    after_vacates: get("after_vacates"),
+                    vacates: get("vacates"),
+                    true_now: true_min(&now, &agent, (ws, we)),
+                    true_later: None,
+                });
+            }
+            for g in grows_seen.iter_mut() {
+                if g.true_later.is_none() && secs - g.at >= 5.0 {
+                    g.true_later = Some(true_min(&now, &g.agent, g.range));
+                }
+            }
+        }
+        match armed_at {
+            Some(_) => {
+                if min < target {
+                    dips += 1;
+                    worst = worst.min(min);
+                }
+            }
+            None if min >= target => {
+                armed_at = Some(start.elapsed().as_secs_f64())
+            }
+            None => {}
+        }
+        let t = tokio::time::Instant::now();
+        if t >= next_lag {
+            let secs = start.elapsed().as_secs_f64();
+            for (i, node) in nodes.iter().enumerate() {
+                lag_sum[i] += node_lag(node).await;
+                for agent in
+                    node.space.local_agent_store().get_all().await.unwrap()
+                {
+                    let w = sectors(agent.get_cur_storage_arc())
+                        .map_or(0, |(s, e)| e - s);
+                    if track[i].last().map(|x| x.1) != Some(w) {
+                        track[i].push((secs, w));
+                    }
+                }
+            }
+            lag_n += 1;
+            next_lag += Duration::from_secs(1);
+        }
+        if cov != last {
+            last = cov.clone();
+            stable_since = t;
+        } else if count(EXECUTED) > 0 && stable_since.elapsed() >= SETTLE {
+            break (true, now);
+        }
+        if t >= next_report {
+            let (top, med, max) = concentration(&now);
+            println!(
+                "  t={:>4.0}s min cov {min}, copies {}, executed {}, grows {}, \
+                 top10% {:.0}%, median {med}, max {max}",
+                start.elapsed().as_secs_f64(),
+                cov.iter().sum::<u32>(),
+                count(EXECUTED),
+                count(GREW) + count(GROW_EXECUTED) + count(CRITICAL_REPAIR),
+                100.0 * top
+            );
+            next_report += Duration::from_secs(30);
+        }
+        if t >= deadline {
+            break (false, now);
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+
+    let cov = coverage(&final_view);
+    let (top, med, max) = concentration(&final_view);
+    let below = cov.iter().filter(|&&c| c < target).count();
+    let at = cov.iter().filter(|&&c| c == target).count();
+    let stuck = could_shrink(&final_view, target).len();
+    println!(
+        "RESULT {rule} N={n} R={target}: settled {settled} at {:.0}s \
+         (all sectors reached R at {}), copies {} (floor {}), sectors at R \
+         {at}/{}, below R {below}, dips after reaching R {dips} (worst {}), \
+         still able to shrink {stuck}, top10% hold {:.0}%, median agent {med} \
+         sectors, busiest {max}; announced {}, executed {}, stood down {}, \
+         grows {}",
+        (stable_since - start).as_secs_f64(),
+        armed_at.map_or("never".into(), |a| format!("{a:.0}s")),
+        cov.iter().sum::<u32>(),
+        NUM_SECTORS * target,
+        cov.len(),
+        if dips > 0 {
+            worst.to_string()
+        } else {
+            "-".into()
+        },
+        100.0 * top,
+        count(ANNOUNCED),
+        count(EXECUTED),
+        count(STOOD_DOWN),
+        count(GREW) + count(GROW_EXECUTED) + count(CRITICAL_REPAIR),
+    );
+    let lag: Vec<f64> =
+        lag_sum.iter().map(|s| s / lag_n.max(1) as f64).collect();
+    id_effect(&nodes, &rule, &lag).await;
+    report_tracks(&rule, &track);
+    report_grows(&rule, target, &grows_seen);
+    assert_eq!(dips, 0, "coverage fell below the target with no deaths");
+    drop(nodes);
+
+    let kill_pct: u32 = env("SCALE_KILL_PCT", 0);
+    if kill_pct > 0 {
+        dieoff(&rule, target, kill_pct, &final_view, harnesses).await;
+    }
+}
+
+/// Small deterministic-enough RNG from fresh random bytes (xorshift).
+struct Rng(u64);
+impl Rng {
+    fn new() -> Self {
+        let b = kitsune2_test_utils::random_bytes(8);
+        Rng(u64::from_le_bytes(b[..8].try_into().unwrap()) | 1)
+    }
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    /// k distinct indices out of 0..n.
+    fn pick(&mut self, n: usize, k: usize) -> Vec<usize> {
+        let mut idx: Vec<usize> = (0..n).collect();
+        for i in 0..k {
+            let j = i + (self.next() as usize) % (n - i);
+            idx.swap(i, j);
+        }
+        idx.truncate(k);
+        idx
+    }
+}
+
+/// Why is a sector still below R? For the first and the worst such
+/// sector: true copies, and how each survivor sees it (copies counted from
+/// its peer store, dead agents among them, dead agents it has marked
+/// unresponsive). Plus every sharding event since the kill.
+async fn stuck_report(
+    live: &[&kitsune2_gossip::harness::K2GossipFunctionalTestHarness],
+    dead_ids: &[String],
+    cov: &[u32],
+    target: u32,
+    ev0: usize,
+    gl0: usize,
+) {
+    let first = cov.iter().position(|&c| c < target).unwrap();
+    let worst = (0..cov.len()).min_by_key(|&i| cov[i]).unwrap();
+    for s in [first, worst] {
+        let mut seen = Vec::new();
+        let (mut dead_counted, mut dead_marked, mut dead_known) = (0, 0, 0);
+        for node in live {
+            let mut n = 0;
+            for p in node.space.peer_store().get_all().await.unwrap() {
+                if p.is_tombstone {
+                    continue;
+                }
+                let covers = sectors(p.storage_arc)
+                    .is_some_and(|(a, b)| a <= s as u32 && (s as u32) < b);
+                let is_dead = dead_ids.contains(&format!("{:?}", p.agent));
+                if is_dead {
+                    dead_known += 1;
+                    if let Some(url) = p.url.clone()
+                        && let Ok(Some(_)) =
+                            node.peer_meta_store.get_unresponsive(url).await
+                    {
+                        dead_marked += 1;
+                    }
+                }
+                if covers {
+                    n += 1;
+                    if is_dead {
+                        dead_counted += 1;
+                    }
+                }
+            }
+            seen.push(n);
+        }
+        // Who could grow into sector s (their sibling half contains it),
+        // and does anyone mark the dead holders of s?
+        let mut growers = 0;
+        let mut growers_marked = 0;
+        let mut dead_holders: Vec<(String, kitsune2_api::Url)> = Vec::new();
+        for node in live {
+            for p in node.space.peer_store().get_all().await.unwrap() {
+                let id = format!("{:?}", p.agent);
+                if dead_ids.contains(&id)
+                    && sectors(p.storage_arc)
+                        .is_some_and(|(a, b)| a <= s as u32 && (s as u32) < b)
+                    && !dead_holders.iter().any(|(d, _)| *d == id)
+                    && let Some(u) = p.url.clone()
+                {
+                    dead_holders.push((id, u));
+                }
+            }
+        }
+        let mut marked_by = vec![0usize; dead_holders.len()];
+        for node in live {
+            let mut sib = None;
+            for a in node.space.local_agent_store().get_all().await.unwrap() {
+                if let Some((a0, b0)) = sectors(a.get_cur_storage_arc()) {
+                    let w = b0 - a0;
+                    if w < NUM_SECTORS {
+                        let s0 = a0 ^ w;
+                        sib = Some((s0, s0 + w));
+                    }
+                }
+            }
+            let could_grow =
+                sib.is_some_and(|(a, b)| a <= s as u32 && (s as u32) < b);
+            if could_grow {
+                growers += 1;
+            }
+            let mut all = true;
+            for (j, (_, u)) in dead_holders.iter().enumerate() {
+                let m = matches!(
+                    node.peer_meta_store.get_unresponsive(u.clone()).await,
+                    Ok(Some(_))
+                );
+                if m {
+                    marked_by[j] += 1;
+                } else {
+                    all = false;
+                }
+            }
+            if could_grow && all {
+                growers_marked += 1;
+            }
+        }
+        println!(
+            "  STUCK sector {s}: survivors whose sibling half contains it {growers}              (of which marked every dead holder {growers_marked}); dead holders {},              each marked by how many of {} survivors: {marked_by:?}",
+            dead_holders.len(),
+            live.len()
+        );
+        let k = live.len() as f64;
+        println!(
+            "  STUCK sector {s}: true copies {}; survivors see {:.1} on average              (min {}, max {}), of which dead {:.1}; dead peers still in a              survivor's store {:.1}, marked unresponsive {:.1}",
+            cov[s],
+            seen.iter().sum::<u32>() as f64 / k,
+            seen.iter().min().unwrap(),
+            seen.iter().max().unwrap(),
+            dead_counted as f64 / k,
+            dead_known as f64 / k,
+            dead_marked as f64 / k
+        );
+    }
+    // Per node: anyone who could grow into the first short sector, or is
+    // partway through a grow (current arc not yet at its target), with its
+    // grow-related events since the kill.
+    let s = first as u32;
+    let glog = grow_log().lock().unwrap().clone();
+    let kill_at = gl0.min(glog.len());
+    for node in live {
+        for a in node.space.local_agent_store().get_all().await.unwrap() {
+            let id = format!("{:?}", a.agent());
+            let cur = sectors(a.get_cur_storage_arc());
+            let tgt = sectors(a.get_tgt_storage_arc());
+            let sib = cur.and_then(|(a0, b0)| {
+                let w = b0 - a0;
+                (w < NUM_SECTORS).then(|| (a0 ^ w, (a0 ^ w) + w))
+            });
+            let could = sib.is_some_and(|(x, y)| x <= s && s < y);
+            let mid = cur != tgt;
+            if !could && !mid {
+                continue;
+            }
+            let mine: Vec<_> = glog[kill_at..]
+                .iter()
+                .filter(|(ag, _, _)| *ag == id)
+                .collect();
+            println!(
+                "  NODE {}: cur {cur:?} tgt {tgt:?} sibling {sib:?} could-grow-into-{s} {could} mid-grow {mid}; {} grow events since kill",
+                &id[..id.len().min(14)],
+                mine.len()
+            );
+            let (sync, rest): (Vec<_>, Vec<_>) = mine
+                .iter()
+                .copied()
+                .partition(|(_, m, _)| m.starts_with("sharding: sync"));
+            for (_, m, f) in rest.iter().rev().take(3).rev() {
+                println!("      {m} {f:?}");
+            }
+            if mid {
+                // Copy-freeze summary: rounds this node started, how far
+                // they got, how many partners, and its last arc update.
+                let field = |f: &Vec<(String, String)>, k: &str| {
+                    f.iter()
+                        .find(|(n, _)| n == k)
+                        .map(|(_, v)| v.clone())
+                        .unwrap_or_default()
+                };
+                let mut hist: std::collections::BTreeMap<String, usize> =
+                    Default::default();
+                let mut partners = std::collections::HashSet::new();
+                for (_, m, f) in &sync {
+                    let key = match m.as_str() {
+                        "sharding: sync initiate" => {
+                            partners.insert(field(f, "peer"));
+                            format!(
+                                "initiate {}",
+                                if field(f, "started").starts_with("Ok(true") {
+                                    "ok"
+                                } else {
+                                    "not started"
+                                }
+                            )
+                        }
+                        "sharding: sync round step" => format!(
+                            "step {}",
+                            field(f, "step").trim_matches('"')
+                        ),
+                        other => other
+                            .trim_start_matches("sharding: sync ")
+                            .to_string(),
+                    };
+                    *hist.entry(key).or_default() += 1;
+                }
+                println!(
+                    "      SYNC since kill: {hist:?}; distinct partners {}",
+                    partners.len()
+                );
+                if let Some((_, _, f)) = sync
+                    .iter()
+                    .rev()
+                    .find(|(_, m, _)| m == "sharding: sync arc update attempt")
+                {
+                    println!("      SYNC last arc update: {f:?}");
+                }
+            }
+        }
+    }
+    let ev = events().lock().unwrap()[ev0..].to_vec();
+    let mut hist: std::collections::BTreeMap<String, usize> =
+        Default::default();
+    for (_, m) in ev {
+        *hist.entry(m).or_default() += 1;
+    }
+    println!("  STUCK events since kill: {hist:?}");
+}
+
+/// Sectors left with no holder when the agents at `dead` are gone.
+fn orphaned(view: &[AgentView], dead: &[usize]) -> usize {
+    let mut cov = vec![0u32; NUM_SECTORS as usize];
+    for (i, (_, _, r)) in view.iter().enumerate() {
+        if dead.contains(&i) {
+            continue;
+        }
+        if let Some((s, e)) = r {
+            for c in &mut cov[*s as usize..*e as usize] {
+                *c += 1;
+            }
+        }
+    }
+    cov.iter().filter(|&&c| c == 0).count()
+}
+
+async fn dieoff(
+    rule: &str,
+    target: u32,
+    kill_pct: u32,
+    settled: &[AgentView],
+    harnesses: Vec<kitsune2_gossip::harness::K2GossipFunctionalTestHarness>,
+) {
+    let n = harnesses.len();
+    let k = (n * kill_pct as usize).div_ceil(100);
+    let mut rng = Rng::new();
+    // (1) The simulator's measure, on the settled layout. `settled` is in
+    // node order (one agent per node), as `agents()` builds it.
+    let draws = 10_000;
+    let mut lossy = 0;
+    let mut orphan_sum = 0;
+    for _ in 0..draws {
+        let o = orphaned(settled, &rng.pick(n, k));
+        if o > 0 {
+            lossy += 1;
+            orphan_sum += o;
+        }
+    }
+    let stored: u32 = settled
+        .iter()
+        .map(|(_, _, r)| r.map_or(0, |(s, e)| e - s))
+        .sum();
+    println!(
+        "DIEOFF {rule} N={n} R={target}: killing {k} of {n} at random leaves \
+         a sector with no holder in {:.1}% of {draws} draws (mean {:.1} \
+         sectors when it does); stored {stored}",
+        100.0 * lossy as f64 / draws as f64,
+        if lossy > 0 {
+            orphan_sum as f64 / lossy as f64
+        } else {
+            0.0
+        }
+    );
+
+    // (2) One real die-off: drop k random nodes, watch the survivors.
+    let dead = rng.pick(n, k);
+    let lost_now = orphaned(settled, &dead);
+    let mut survivors: Vec<_> = harnesses
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, h)| (!dead.contains(&i)).then_some(h))
+        .collect();
+    let mut dead_ids: Vec<String> =
+        dead.iter().map(|&i| settled[i].0.clone()).collect();
+    let ev0 = events().lock().unwrap().len();
+    let gl0 = grow_log().lock().unwrap().len();
+    let start = tokio::time::Instant::now();
+    let recover_s: u64 = env("SCALE_RECOVER_S", 300);
+    // Optional second wave: SCALE_KILL2_PCT of the ORIGINAL node count,
+    // SCALE_KILL2_AFTER_S seconds after the first (default 30).
+    let kill2_pct: u32 = env("SCALE_KILL2_PCT", 0);
+    let kill2_after: u64 = env("SCALE_KILL2_AFTER_S", 30);
+    let k2 = (n * kill2_pct as usize).div_ceil(100);
+    let mut wave2_at: Option<tokio::time::Instant> = None;
+    let mut wave2_line = String::new();
+    let mut back_at: Option<f64> = None;
+    let mut back2_at: Option<f64> = None;
+    let mut worst_zero = 0usize;
+    let mut last_report = start;
+    loop {
+        if k2 > 0
+            && wave2_at.is_none()
+            && start.elapsed() >= Duration::from_secs(kill2_after)
+        {
+            // The second wave, on the layout the first wave's repair has
+            // reached by now: the loss chance over 10,000 random draws of
+            // k2 survivors, then one real kill of k2 survivors.
+            let live: Vec<_> = survivors.iter().collect();
+            let view = agents(&live).await;
+            let cov = coverage(&view);
+            let below = cov.iter().filter(|&&c| c < target).count();
+            let m = survivors.len();
+            let (mut lossy, mut orphan_sum) = (0usize, 0usize);
+            for _ in 0..draws {
+                let o = orphaned(&view, &rng.pick(m, k2));
+                if o > 0 {
+                    lossy += 1;
+                    orphan_sum += o;
+                }
+            }
+            let dead2 = rng.pick(m, k2);
+            let lost2 = orphaned(&view, &dead2);
+            dead_ids.extend(dead2.iter().map(|&i| view[i].0.clone()));
+            survivors = survivors
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, h)| (!dead2.contains(&i)).then_some(h))
+                .collect();
+            wave2_line = format!(
+                "wave 2 at {kill2_after}s: below R {below} before it; killing {k2} of {m}                  survivors leaves a sector with no holder in {:.1}% of {draws} draws                  (mean {:.1} when it does); real kill: no holder {lost2}",
+                100.0 * lossy as f64 / draws as f64,
+                if lossy > 0 {
+                    orphan_sum as f64 / lossy as f64
+                } else {
+                    0.0
+                }
+            );
+            println!("DIEOFF {rule} N={n} R={target}: {wave2_line}");
+            wave2_at = Some(tokio::time::Instant::now());
+        }
+        let live: Vec<_> = survivors.iter().collect();
+        let view = agents(&live).await;
+        let cov = coverage(&view);
+        let zero = cov.iter().filter(|&&c| c == 0).count();
+        let below = cov.iter().filter(|&&c| c < target).count();
+        worst_zero = worst_zero.max(zero);
+        if below == 0 {
+            match wave2_at {
+                None if back_at.is_none() => {
+                    back_at = Some(start.elapsed().as_secs_f64())
+                }
+                Some(w) if back2_at.is_none() => {
+                    back2_at = Some(w.elapsed().as_secs_f64())
+                }
+                _ => {}
+            }
+        }
+        if last_report.elapsed() >= Duration::from_secs(30) {
+            println!(
+                "  after kill t={:>4.0}s: below R {below}, no holder {zero}, copies {}",
+                start.elapsed().as_secs_f64(),
+                cov.iter().sum::<u32>()
+            );
+            if below > 0 {
+                stuck_report(&live, &dead_ids, &cov, target, ev0, gl0).await;
+            }
+            last_report = tokio::time::Instant::now();
+        }
+        let wave2_pending = k2 > 0 && wave2_at.is_none();
+        let healed = if k2 > 0 {
+            back2_at.is_some()
+        } else {
+            back_at.is_some()
+        };
+        if (!wave2_pending && healed)
+            || start.elapsed() >= Duration::from_secs(recover_s)
+        {
+            let (top, med, max) = concentration(&view);
+            println!(
+                "DIEOFF {rule} N={n} R={target}: real kill of {k}: sectors with no                  holder at the kill {lost_now}, worst afterwards {worst_zero};                  back at R everywhere: {}; copies {}, below R {below}, top10% {:.0}%,                  median {med}, busiest {max}",
+                back_at.map_or(
+                    if wave2_at.is_some() {
+                        "not before wave 2".to_string()
+                    } else {
+                        format!("no, after {recover_s}s")
+                    },
+                    |t| format!("{t:.0}s")
+                ),
+                cov.iter().sum::<u32>(),
+                100.0 * top
+            );
+            if k2 > 0 {
+                println!(
+                    "DIEOFF2 {rule} N={n} R={target}: {wave2_line}; back at R after wave 2: {}",
+                    back2_at.map_or(
+                        format!("no, by {recover_s}s after wave 1"),
+                        |t| format!("{t:.0}s")
+                    )
+                );
+            }
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+#[derive(Clone)]
+struct GrowCheck {
+    at: f64,
+    agent: String,
+    anticipatory: bool,
+    range: (u32, u32),
+    seen: u32,
+    after_vacates: u32,
+    vacates: u32,
+    true_now: u32,
+    true_later: Option<u32>,
+}
+
+/// Fewest copies over `range` among every agent except `skip`.
+fn true_min(view: &[AgentView], skip: &str, range: (u32, u32)) -> u32 {
+    let mut cov = vec![0u32; NUM_SECTORS as usize];
+    for (id, _, r) in view {
+        if id == skip {
+            continue;
+        }
+        if let Some((s, e)) = r {
+            for c in &mut cov[*s as usize..*e as usize] {
+                *c += 1;
+            }
+        }
+    }
+    cov[range.0 as usize..range.1 as usize]
+        .iter()
+        .copied()
+        .min()
+        .unwrap_or(0)
+}
+
+/// Were the grows needed? For each grow cause: how many, and how many
+/// found the range truly short (below R without the grower) at the time
+/// and 5 s later.
+fn report_grows(rule: &str, r: u32, g: &[GrowCheck]) {
+    for (label, ant) in [
+        ("declared short", false),
+        ("short only after announced vacates", true),
+    ] {
+        let c: Vec<_> = g.iter().filter(|x| x.anticipatory == ant).collect();
+        if c.is_empty() {
+            println!("GROWS {rule}: {label}: 0");
+            continue;
+        }
+        let n = c.len() as f64;
+        let mean = |f: &dyn Fn(&GrowCheck) -> u32| {
+            c.iter().map(|x| f(x) as f64).sum::<f64>() / n
+        };
+        println!(
+            "GROWS {rule}: {label}: {} grows; truly short then {}, 5 s later {}              (of {} checked); mean copies seen {:.1}, after vacates {:.1},              vacates {:.1}, true then {:.1}",
+            c.len(),
+            c.iter().filter(|x| x.true_now < r).count(),
+            c.iter()
+                .filter(|x| x.true_later.is_some_and(|t| t < r))
+                .count(),
+            c.iter().filter(|x| x.true_later.is_some()).count(),
+            mean(&|x| x.seen),
+            mean(&|x| x.after_vacates),
+            mean(&|x| x.vacates),
+            mean(&|x| x.true_now),
+        );
+    }
+    for x in g.iter().take(12) {
+        println!(
+            "GROWS {rule}: t={:.0}s range {:?} ({} sectors) seen {} after vacates {}              ({} vacates) true then {} later {:?}",
+            x.at,
+            x.range,
+            x.range.1 - x.range.0,
+            x.seen,
+            x.after_vacates,
+            x.vacates,
+            x.true_now,
+            x.true_later
+        );
+    }
+}
+
+/// Did the biggest nodes never shrink, or shrink and grow back? Prints
+/// every node that ends at 256+ sectors with its full width history, and
+/// counts, over all nodes, how many ever grew after shrinking.
+fn report_tracks(rule: &str, track: &[Vec<(f64, u32)>]) {
+    // A grow is a widening from a non-empty arc (joining, 0 -> full, is not).
+    let regrew = |t: &Vec<(f64, u32)>| {
+        t.windows(2).any(|w| w[0].1 > 0 && w[1].1 > w[0].1)
+    };
+    let full = NUM_SECTORS;
+    let never_left = track
+        .iter()
+        .filter(|t| !t.is_empty() && t.iter().all(|x| x.1 == full))
+        .count();
+    println!(
+        "TRACK {rule}: nodes that never left the full ring {never_left};          nodes that grew at some point {}",
+        track.iter().filter(|t| regrew(t)).count()
+    );
+    for (i, t) in track.iter().enumerate() {
+        if t.last().is_some_and(|x| x.1 >= full / 2) {
+            println!(
+                "TRACK {rule}: node {i} ends at {}; history {:?}",
+                t.last().unwrap().1,
+                t.iter()
+                    .map(|(s, w)| format!("{s:.0}s:{w}"))
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+}
+
+/// One node's lag estimate in seconds, as controller.rs `lag_estimate`
+/// computes it: the 90th percentile of time since the last completed
+/// gossip round with each peer, clamped to the test's 0.25-2 s.
+async fn node_lag(
+    node: &kitsune2_gossip::harness::K2GossipFunctionalTestHarness,
+) -> f64 {
+    let now = kitsune2_api::Timestamp::now();
+    let mut st = Vec::new();
+    for peer in node.space.peer_store().get_all().await.unwrap() {
+        if peer.is_tombstone {
+            continue;
+        }
+        let Some(url) = peer.url.clone() else {
+            continue;
+        };
+        if let Ok(Some(ts)) =
+            node.peer_meta_store.last_gossip_timestamp(url).await
+        {
+            st.push((now.as_micros() - ts.as_micros()) as f64 / 1e6);
+        }
+    }
+    if st.is_empty() {
+        return 2.0;
+    }
+    st.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    st[((st.len() * 9) / 10).min(st.len() - 1)].clamp(0.25, 2.0)
+}
+
+/// Ranks 0..n with ties averaged (for Spearman).
+fn ranks(v: &[f64]) -> Vec<f64> {
+    let mut idx: Vec<usize> = (0..v.len()).collect();
+    idx.sort_by(|&a, &b| v[a].partial_cmp(&v[b]).unwrap());
+    let mut r = vec![0.0; v.len()];
+    let mut i = 0;
+    while i < idx.len() {
+        let mut j = i;
+        while j + 1 < idx.len() && v[idx[j + 1]] == v[idx[i]] {
+            j += 1;
+        }
+        for k in i..=j {
+            r[idx[k]] = (i + j) as f64 / 2.0;
+        }
+        i = j + 1;
+    }
+    r
+}
+
+fn spearman(x: &[f64], y: &[f64]) -> f64 {
+    let (rx, ry) = (ranks(x), ranks(y));
+    let n = rx.len() as f64;
+    let (mx, my) = (rx.iter().sum::<f64>() / n, ry.iter().sum::<f64>() / n);
+    let (mut sxy, mut sxx, mut syy) = (0.0, 0.0, 0.0);
+    for (a, b) in rx.iter().zip(&ry) {
+        sxy += (a - mx) * (b - my);
+        sxx += (a - mx) * (a - mx);
+        syy += (b - my) * (b - my);
+    }
+    if sxx == 0.0 || syy == 0.0 {
+        0.0
+    } else {
+        sxy / (sxx * syy).sqrt()
+    }
+}
+
+/// Does final arc size follow the agent id? Shrink races are broken by
+/// id (controller.rs `lower_racer`: the lower id goes first), and the
+/// polite-shrink simulator found that this leaves the HIGH ids big
+/// (results/pileup_log.md). Prints the rank correlation of final sectors
+/// with the id's place in that order, and each agent's size in id order.
+async fn id_effect(
+    nodes: &[&kitsune2_gossip::harness::K2GossipFunctionalTestHarness],
+    rule: &str,
+    lag: &[f64],
+) {
+    let mut v = Vec::new();
+    for node in nodes {
+        for agent in node.space.local_agent_store().get_all().await.unwrap() {
+            let w =
+                sectors(agent.get_cur_storage_arc()).map_or(0, |(s, e)| e - s);
+            v.push((agent.agent().clone(), agent.agent().loc(), w));
+        }
+    }
+    let w: Vec<f64> = v.iter().map(|x| x.2 as f64).collect();
+    let (lo, hi) = lag
+        .iter()
+        .fold((f64::MAX, 0.0f64), |(a, b), &x| (a.min(x), b.max(x)));
+    let mut by: Vec<(f64, u32)> =
+        lag.iter().copied().zip(v.iter().map(|x| x.2)).collect();
+    by.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+    println!(
+        "LAG {rule}: final sectors vs the node's mean lag estimate rho {:+.2}          (lag {lo:.2}-{hi:.2} s); (lag s, sectors) slowest last: {:?}",
+        spearman(lag, &w),
+        by.iter()
+            .map(|(l, s)| (format!("{l:.2}"), *s))
+            .collect::<Vec<_>>()
+    );
+    v.sort_by(|a, b| a.0.cmp(&b.0));
+    let order: Vec<f64> = (0..v.len()).map(|i| i as f64).collect();
+    let loc: Vec<f64> = v.iter().map(|x| x.1 as f64).collect();
+    let size: Vec<f64> = v.iter().map(|x| x.2 as f64).collect();
+    println!(
+        "IDS {rule}: final sectors vs place in the id order (lowest first)          rho {:+.2}; vs ring location rho {:+.2}; sizes in id order: {:?}",
+        spearman(&order, &size),
+        spearman(&loc, &size),
+        v.iter().map(|x| x.2).collect::<Vec<_>>()
+    );
+}

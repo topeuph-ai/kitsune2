@@ -328,6 +328,16 @@ impl TxSpaceHandler for TxHandlerTranslator {
         })
     }
 
+    fn clear_unresponsive(&self, peer: Url) -> BoxFut<'_, K2Result<()>> {
+        Box::pin(async move {
+            let core_space = self
+                .1
+                .upgrade()
+                .ok_or(K2Error::other("CoreSpace had been dropped."))?;
+            core_space.peer_meta_store.clear_unresponsive(peer).await
+        })
+    }
+
     fn is_any_agent_at_url_blocked(&self, peer_url: &Url) -> K2Result<bool> {
         let core_space = self
             .1

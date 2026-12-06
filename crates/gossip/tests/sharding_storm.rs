@@ -107,10 +107,13 @@ async fn storm(patient_lowest: bool) {
         // As `common::recent_contact` (this file does not use `common`).
         require_recent_contact: std::env::var("SHARDING_RECENT_CONTACT")
             .map_or(true, |v| v != "0"),
+        forgive_returned: true,
         announce_alongside: true,
         coordinated_growth: std::env::var("SHARDING_COORDINATED_GROWTH")
             .is_ok_and(|v| v == "1"),
         critical_repair: true,
+        expanding_repair: false,
+        repair_stagger: 2.0,
         pinned: false,
         probe_sibling_holders: std::env::var("SHARDING_PROBE")
             .map_or(true, |v| v != "0"),

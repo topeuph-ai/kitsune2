@@ -1,7 +1,7 @@
 //! The sharding controller: decides target arcs and coordinates shrinks.
 
 use super::blocks::{
-    MAX_LEVEL, block_arc, home_sector, sibling_half, vacate_half,
+    MAX_LEVEL, block, block_arc, home_sector, sibling_half, vacate_half,
 };
 use super::coverage::{min_over, others_coverage, subtract_sectors};
 use super::intents::{
@@ -41,11 +41,20 @@ struct AgentControl {
     grow_acc: Duration,
     /// How long the shrink condition has held continuously.
     shrink_acc: Duration,
+    /// How long an expanding-repair hole has been seen continuously.
+    repair_acc: Duration,
+    /// Time since the last shrink-view diagnostic (tests only).
+    #[cfg(any(test, feature = "test-utils"))]
+    view_log_acc: Duration,
     /// An announced, not yet executed, shrink.
     pending: Option<PendingShrink>,
     /// An announced, not yet executed, grow (V7 coordinated growth). Its
     /// `vacate` field is the range to take.
     pending_grow: Option<PendingShrink>,
+    /// A coordinated grow that has been executed and is being synced. Its
+    /// intent is kept announced until the declared arc covers the range,
+    /// so peers do not grow into the same range while the data arrives.
+    syncing_grow: Option<PendingShrink>,
 }
 
 #[derive(Debug)]
@@ -164,13 +173,14 @@ impl K2Sharding {
         let peers = self.peer_store.get_all().await?;
         let now = Timestamp::now();
         let live_intents = self.intents.live(now);
-        let mut live_grows = self.grow_intents.live(now);
+        let live_grows = self.grow_intents.live(now);
         // Tests can make this node act on a view of the peer store and
-        // the intent table that is a fixed time old, both from the same
+        // the intent tables that is a fixed time old, all from the same
         // instant, to exercise the stale-view race on a fast transport.
         #[cfg(any(test, feature = "test-utils"))]
-        let (peers, live_intents) =
-            self.view_delay.apply(now, peers, live_intents);
+        let (peers, live_intents, live_grows) =
+            self.view_delay.apply(now, peers, live_intents, live_grows);
+        let mut live_grows = live_grows;
 
         let own_ids = local_agents
             .iter()
@@ -185,6 +195,8 @@ impl K2Sharding {
         // here, the analogue of departed arcs ageing out of a declared
         // snapshot.
         let mut gone = own_ids.clone();
+        // Marked peers and when they were marked, for `forgive_returned`.
+        let mut marked_at: Vec<(AgentId, Url, Timestamp)> = Vec::new();
         for peer in &peers {
             if peer.is_tombstone || gone.contains(&peer.agent) {
                 continue;
@@ -197,19 +209,20 @@ impl K2Sharding {
             if view_delay::ignore_unresponsive() {
                 continue;
             }
-            if let Ok(Some(_)) =
-                self.peer_meta_store.get_unresponsive(url).await
+            if let Ok(Some(when)) =
+                self.peer_meta_store.get_unresponsive(url.clone()).await
             {
                 gone.insert(peer.agent.clone());
+                marked_at.push((peer.agent.clone(), url, when));
             }
         }
 
         // Redundancy provided by (responsive) remote peers only; each
         // agent's view adds this node's *other* local agents back in
         // below.
-        let base_cov = others_coverage(&peers, &gone);
+        let mut base_cov = others_coverage(&peers, &gone);
 
-        let visible_peers = peers
+        let mut visible_peers = peers
             .iter()
             .filter(|p| !p.is_tombstone && !gone.contains(&p.agent))
             .count()
@@ -241,8 +254,43 @@ impl K2Sharding {
             );
         }
         retain_declared(&mut live_intents, &declared_arcs, &own_ids);
-        retain_growers(&mut live_grows, &declared_arcs, &own_ids);
+        retain_growers(&mut live_grows, &declared_arcs, &own_ids, &gone);
+        // Per-peer bookkeeping only for peers still in the store.
+        {
+            let urls: HashSet<&Url> =
+                peers.iter().filter_map(|p| p.url.as_ref()).collect();
+            self.contact
+                .lock()
+                .expect("poisoned")
+                .retain(|u, _| urls.contains(u));
+            self.last_probe
+                .lock()
+                .expect("poisoned")
+                .retain(|u, _| urls.contains(u));
+        }
         let lag = self.lag_estimate(&peers, &gone, now).await;
+
+        // A marked peer that has gossiped with us since it was marked is
+        // back: count it again while it stays in recent contact, rather
+        // than for as long as kitsune2 keeps the mark (5-20 minutes).
+        if self.config.forgive_returned && !marked_at.is_empty() {
+            let back = self.returned_peers(&marked_at, lag, now).await;
+            if !back.is_empty() {
+                for a in &back {
+                    gone.remove(a);
+                }
+                tracing::debug!(
+                    n = back.len(),
+                    "sharding: counting returned peers despite their mark"
+                );
+                base_cov = others_coverage(&peers, &gone);
+                visible_peers = peers
+                    .iter()
+                    .filter(|p| !p.is_tombstone && !gone.contains(&p.agent))
+                    .count()
+                    + local_agents.len();
+            }
+        }
 
         // Coverage for shrink decisions: with `require_recent_contact`,
         // only holders heard from within the current wait count.
@@ -312,7 +360,17 @@ impl K2Sharding {
                 }
             }
         }
+        // The brake deliberately sends no withdrawal: peers keep counting
+        // the cancelled shrinks as leaving until the intents expire, which
+        // keeps them cautious just after a death. Withdrawing here was
+        // tried (V7b) and gave 126 and 382 shrinks below target within
+        // the grace after kills in the chaos soak, against 0 without it.
         for agent in &local_agents {
+            // Tests can put a node to sleep (sharding_churn).
+            #[cfg(any(test, feature = "test-utils"))]
+            if view_delay::paused(agent.agent()) {
+                continue;
+            }
             // The declared redundancy this agent sees around itself:
             // remote peers plus sibling local agents, excluding itself.
             let mut shrink_cov = shrink_base_cov.clone();
@@ -335,10 +393,39 @@ impl K2Sharding {
                         target_level: MAX_LEVEL,
                         grow_acc: Duration::ZERO,
                         shrink_acc: Duration::ZERO,
+                        repair_acc: Duration::ZERO,
                         pending: None,
                         pending_grow: None,
+                        syncing_grow: None,
+                        #[cfg(any(test, feature = "test-utils"))]
+                        view_log_acc: Duration::ZERO,
                     }
                 });
+
+            // Diagnostic: what the shrink decision sees, every 10 s.
+            #[cfg(any(test, feature = "test-utils"))]
+            {
+                ctl.view_log_acc += elapsed;
+                if ctl.declared_level > 0
+                    && ctl.view_log_acc >= Duration::from_secs(10)
+                {
+                    ctl.view_log_acc = Duration::ZERO;
+                    let (vs, ve) = vacate_half(ctl.home, ctl.declared_level);
+                    tracing::debug!(
+                        agent = ?agent.agent(),
+                        level = ctl.declared_level,
+                        target = ctl.target_level,
+                        shrink_min = min_over(&shrink_cov, vs, ve),
+                        grow_min = min_over(&grow_cov, vs, ve),
+                        peers = peers.len(),
+                        marked = gone.len() - own_ids.len(),
+                        visible = visible_peers,
+                        lag_ms = lag.as_millis() as u64,
+                        pending = ctl.pending.is_some(),
+                        "sharding: shrink view"
+                    );
+                }
+            }
 
             self.tick_agent(
                 agent,
@@ -402,6 +489,23 @@ impl K2Sharding {
             return;
         }
         if let Some(pending) = &ctl.pending_grow {
+            // A range that falls to one copy or none while we wait is
+            // repaired at once; the announcement stays up while it syncs.
+            if cfg.critical_repair
+                && is_critical(
+                    &grow_view(&grow_cov, live_intents, agent.agent()),
+                    pending.vacate,
+                )
+            {
+                tracing::debug!(
+                    agent = ?agent.agent(),
+                    "sharding: critical repair while a grow was pending"
+                );
+                let pending = ctl.pending_grow.take().expect("checked");
+                self.start_grow(agent, ctl);
+                self.keep_grow_announced(agent, ctl, pending);
+                return;
+            }
             if now >= pending.execute_at {
                 self.execute_grow(
                     agent,
@@ -409,6 +513,7 @@ impl K2Sharding {
                     &grow_cov,
                     live_intents,
                     live_grows,
+                    now,
                 )
                 .await;
             }
@@ -421,7 +526,25 @@ impl K2Sharding {
         // not actually hold could shrink us onto data we never synced.
         if agent.get_cur_storage_arc() != block_arc(ctl.home, ctl.target_level)
         {
+            // A coordinated grow stays announced until it has synced, so
+            // peers do not take the same range while the data arrives.
+            if let Some(g) = &mut ctl.syncing_grow
+                && let Some(expires_at) = refreshed_expiry(
+                    g.expires_at,
+                    now + cfg.check_interval(),
+                    g.wait,
+                )
+            {
+                g.expires_at = expires_at;
+                let range = g.vacate;
+                self.publish_grow_intent(agent, range, expires_at).await;
+            }
             return;
+        }
+        if ctl.syncing_grow.take().is_some() {
+            // Synced: the declared arc now covers the range, and peers
+            // drop the intent once they see it (retain_growers).
+            self.grow_intents.remove(agent.agent());
         }
         ctl.declared_level = ctl.target_level;
 
@@ -448,6 +571,9 @@ impl K2Sharding {
         // before announced vacates are subtracted. Only used to label the
         // grow decision in the logs.
         let mut grow_short_without_intents = false;
+        // For the grow-cause log: (start, end, min declared copies, min
+        // after announced vacates, announced vacates overlapping).
+        let mut grow_seen = (0u32, 0u32, 0u32, 0u32, 0usize);
         if ctl.declared_level < MAX_LEVEL {
             let mut eff = grow_cov.clone();
             for (id, intent) in live_intents {
@@ -463,6 +589,18 @@ impl K2Sharding {
             grow_cond = min_over(&eff, ws, we) < cfg.target_redundancy;
             grow_short_without_intents =
                 min_over(&grow_cov, ws, we) < cfg.target_redundancy;
+            grow_seen = (
+                ws,
+                we,
+                min_over(&grow_cov, ws, we),
+                min_over(&eff, ws, we),
+                live_intents
+                    .iter()
+                    .filter(|(id, i)| {
+                        id != agent.agent() && overlaps(i.vacate, (ws, we))
+                    })
+                    .count(),
+            );
         }
 
         // Shrink check: does the half we would drop stay strictly above
@@ -487,20 +625,73 @@ impl K2Sharding {
         let grow_need = lag.mul_f64(cfg.grow_persistence);
         let shrink_need = lag.mul_f64(cfg.shrink_persistence);
 
+        // Expanding-ring repair (V4): a short sector further out than the
+        // sibling half, in nobody's reach one doubling up.
+        if cfg.expanding_repair && !grow_cond && ctl.pending.is_none() {
+            let eff = grow_view(&grow_cov, live_intents, agent.agent());
+            match repair_hole(
+                &eff,
+                ctl.home,
+                ctl.declared_level,
+                cfg.target_redundancy,
+            ) {
+                Some((g, range)) => {
+                    ctl.repair_acc += elapsed;
+                    let need = grow_need
+                        + lag.mul_f64((g - 1) as f64 * cfg.repair_stagger);
+                    if ctl.repair_acc >= need {
+                        ctl.repair_acc = Duration::ZERO;
+                        tracing::debug!(
+                            agent = ?agent.agent(),
+                            ring = g,
+                            start = range.0,
+                            end = range.1,
+                            "sharding: expanding repair"
+                        );
+                        self.grow(
+                            agent,
+                            ctl,
+                            &grow_cov,
+                            live_intents,
+                            lag,
+                            now,
+                            range,
+                        )
+                        .await;
+                        return;
+                    }
+                }
+                None => ctl.repair_acc = Duration::ZERO,
+            }
+        } else {
+            ctl.repair_acc = Duration::ZERO;
+        }
+
         if grow_cond && ctl.grow_acc >= grow_need {
             // Safety first: growing wins over shrinking.
             if grow_short_without_intents {
                 tracing::debug!(
                     agent = ?agent.agent(),
+                    ws = grow_seen.0,
+                    we = grow_seen.1,
+                    seen = grow_seen.2,
+                    after_vacates = grow_seen.3,
+                    vacates = grow_seen.4,
                     "sharding: grow cause: sibling half short"
                 );
             } else {
                 tracing::debug!(
                     agent = ?agent.agent(),
+                    ws = grow_seen.0,
+                    we = grow_seen.1,
+                    seen = grow_seen.2,
+                    after_vacates = grow_seen.3,
+                    vacates = grow_seen.4,
                     "sharding: grow cause: announced vacates only"
                 );
             }
-            self.grow(agent, ctl, &grow_cov, live_intents, lag, now)
+            let range = sibling_half(ctl.home, ctl.declared_level);
+            self.grow(agent, ctl, &grow_cov, live_intents, lag, now, range)
                 .await;
         } else if shrink_cond && ctl.shrink_acc >= shrink_need {
             // Patient lowest: hold off while a lower id is racing us for
@@ -538,6 +729,7 @@ impl K2Sharding {
         ctl.shrink_acc = Duration::ZERO;
         ctl.pending = None;
         ctl.pending_grow = None;
+        ctl.syncing_grow = None;
         self.intents.remove(agent.agent());
         self.grow_intents.remove(agent.agent());
         agent.set_tgt_storage_arc_hint(block_arc(ctl.home, ctl.target_level));
@@ -551,6 +743,7 @@ impl K2Sharding {
     /// The grow decision. V6: grow at once. V7 (`coordinated_growth`):
     /// announce the range and re-check after a wait, unless a sector of it
     /// is down to one copy or none, which is repaired at once.
+    #[allow(clippy::too_many_arguments)]
     async fn grow(
         &self,
         agent: &DynLocalAgent,
@@ -559,12 +752,12 @@ impl K2Sharding {
         live_intents: &[(AgentId, ShrinkIntent)],
         lag: Duration,
         now: Timestamp,
+        range: (u32, u32),
     ) {
         let cfg = &self.config;
         if !cfg.coordinated_growth {
             return self.start_grow(agent, ctl);
         }
-        let range = sibling_half(ctl.home, ctl.declared_level);
         if cfg.critical_repair
             && is_critical(&grow_view(cov, live_intents, agent.agent()), range)
         {
@@ -576,8 +769,7 @@ impl K2Sharding {
         }
         let wait = self.wait_for(lag);
         let (execute_at, expires_at) = intent_times(now, wait);
-        let DhtArc::Arc(start, end) =
-            super::blocks::sectors_to_arc(range.0, range.1)
+        let DhtArc::Arc(..) = super::blocks::sectors_to_arc(range.0, range.1)
         else {
             return self.start_grow(agent, ctl);
         };
@@ -588,6 +780,27 @@ impl K2Sharding {
             wait,
         });
         ctl.grow_acc = Duration::ZERO;
+        tracing::debug!(
+            agent = ?agent.agent(),
+            ?range,
+            ?wait,
+            "sharding: announcing grow intent"
+        );
+        self.publish_grow_intent(agent, range, expires_at).await;
+    }
+
+    /// Record a grow intent for `range` and broadcast it.
+    async fn publish_grow_intent(
+        &self,
+        agent: &DynLocalAgent,
+        range: (u32, u32),
+        expires_at: Timestamp,
+    ) {
+        let DhtArc::Arc(start, end) =
+            super::blocks::sectors_to_arc(range.0, range.1)
+        else {
+            return;
+        };
         self.grow_intents.insert(
             agent.agent().clone(),
             ShrinkIntent {
@@ -596,14 +809,27 @@ impl K2Sharding {
                 from: None,
             },
         );
-        tracing::debug!(
-            agent = ?agent.agent(),
-            ?range,
-            ?wait,
-            "sharding: announcing grow intent"
-        );
         self.send_intent(agent, (start, end), expires_at, false, true)
             .await;
+    }
+
+    /// After `start_grow` from an announced grow: keep the intent up
+    /// (locally now, re-broadcast before it lapses) until the sync is done.
+    fn keep_grow_announced(
+        &self,
+        agent: &DynLocalAgent,
+        ctl: &mut AgentControl,
+        pending: PendingShrink,
+    ) {
+        self.grow_intents.insert(
+            agent.agent().clone(),
+            ShrinkIntent {
+                vacate: pending.vacate,
+                expires_at: pending.expires_at,
+                from: None,
+            },
+        );
+        ctl.syncing_grow = Some(pending);
     }
 
     /// Re-check an announced grow: take the range only if it is still
@@ -615,13 +841,13 @@ impl K2Sharding {
         cov: &[u32],
         live_intents: &[(AgentId, ShrinkIntent)],
         live_grows: &[(AgentId, ShrinkIntent)],
+        now: Timestamp,
     ) {
-        let Some(pending) = ctl.pending_grow.take() else {
+        let Some(mut pending) = ctl.pending_grow.take() else {
             return;
         };
-        self.grow_intents.remove(agent.agent());
         let range = pending.vacate;
-        if grow_recheck(
+        match grow_recheck(
             cov,
             live_intents,
             live_grows,
@@ -629,28 +855,64 @@ impl K2Sharding {
             range,
             self.config.target_redundancy,
         ) {
-            tracing::debug!(
-                agent = ?agent.agent(),
-                "sharding: executed coordinated grow"
-            );
-            self.start_grow(agent, ctl);
-        } else {
-            ctl.grow_acc = Duration::ZERO;
-            tracing::debug!(
-                agent = ?agent.agent(),
-                "sharding: grow intent stood down, already covered"
-            );
-            if let DhtArc::Arc(start, end) =
-                super::blocks::sectors_to_arc(range.0, range.1)
-            {
-                self.send_intent(
-                    agent,
-                    (start, end),
+            Recheck::Proceed => {
+                tracing::debug!(
+                    agent = ?agent.agent(),
+                    "sharding: executed coordinated grow"
+                );
+                self.start_grow(agent, ctl);
+                self.keep_grow_announced(agent, ctl, pending);
+            }
+            Recheck::Wait => {
+                // The lowest of several growers: keep the intent up and
+                // look again next interval, as the higher ones stand down.
+                pending.execute_at = now + self.config.check_interval();
+                if let Some(expires_at) = refreshed_expiry(
                     pending.expires_at,
-                    true,
-                    true,
-                )
-                .await;
+                    pending.execute_at,
+                    pending.wait,
+                ) {
+                    pending.expires_at = expires_at;
+                    self.publish_grow_intent(agent, range, expires_at).await;
+                }
+                tracing::debug!(
+                    agent = ?agent.agent(),
+                    "sharding: lowest grower waiting at re-check"
+                );
+                ctl.pending_grow = Some(pending);
+            }
+            Recheck::StandDown => {
+                self.grow_intents.remove(agent.agent());
+                ctl.grow_acc = Duration::ZERO;
+                // For diagnosis: what we saw, and which announced growers
+                // overlapping the range made us stand down.
+                let eff = grow_view(cov, live_intents, agent.agent());
+                let others: Vec<_> = live_grows
+                    .iter()
+                    .filter(|(id, i)| {
+                        id != agent.agent() && overlaps(i.vacate, range)
+                    })
+                    .map(|(id, i)| (id.clone(), i.vacate))
+                    .collect();
+                tracing::debug!(
+                    agent = ?agent.agent(),
+                    ?range,
+                    seen = min_over(&eff, range.0, range.1),
+                    ?others,
+                    "sharding: grow intent stood down, already covered"
+                );
+                if let DhtArc::Arc(start, end) =
+                    super::blocks::sectors_to_arc(range.0, range.1)
+                {
+                    self.send_intent(
+                        agent,
+                        (start, end),
+                        pending.expires_at,
+                        true,
+                        true,
+                    )
+                    .await;
+                }
             }
         }
     }
@@ -910,6 +1172,45 @@ impl K2Sharding {
             lag.mul_f64(self.config.intent_wait),
             Duration::from_millis(self.config.intent_min_wait_ms as u64),
         )
+    }
+
+    /// Of the peers marked unresponsive, those heard from (a gossip
+    /// round completed, either direction) after they were marked and
+    /// within the current wait. Updates the contact record for them, as
+    /// `silent_peers` does for unmarked peers.
+    async fn returned_peers(
+        &self,
+        marked: &[(AgentId, Url, Timestamp)],
+        lag: Duration,
+        now: Timestamp,
+    ) -> HashSet<AgentId> {
+        let lease = self.wait_for(lag);
+        let mut counts = Vec::new();
+        for (agent, url, when) in marked {
+            let n = self
+                .peer_meta_store
+                .completed_rounds(url.clone())
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or(0);
+            counts.push((agent.clone(), url.clone(), *when, n));
+        }
+        let mut contact = self.contact.lock().expect("poisoned");
+        let mut back = HashSet::new();
+        for (agent, url, when, n) in counts {
+            let entry = contact.entry(url).or_insert((n, None));
+            if n > entry.0 {
+                *entry = (n, Some(now));
+            }
+            if let Some(heard) = entry.1
+                && heard > when
+                && (now - heard).unwrap_or_default() < lease
+            {
+                back.insert(agent);
+            }
+        }
+        back
     }
 
     /// Update the record of when each peer was last heard from, and
@@ -1290,9 +1591,20 @@ fn is_critical(eff: &[u32], range: (u32, u32)) -> bool {
     min_over(eff, range.0, range.1) <= 1
 }
 
-/// The V7 grow re-check: take `range` only if it is still short of the
-/// target, counting every other agent's announced vacate as gone and
-/// every lower-id announced grower overlapping it as already there.
+/// The V7 grow re-check: every other agent's announced vacate counts as
+/// gone, and every LOWER-id announced grower overlapping `range` as
+/// already there. Grow if the range is still short; otherwise stand down.
+/// Never wait: this is the simulator's rule (band_sim `_execute_grow`).
+///
+/// It was briefly the patient-lowest rule (count every grower; the lowest
+/// waits while higher ones race), read from `DecideJoin` "patient" in
+/// StaleBand.tla. That rule is about the ceiling, the spec checks safety
+/// only, and it lets each node announce once. On real code it livelocked
+/// after a die-off: higher growers stood down, found the range still
+/// short and re-announced, so the lowest always saw racers and waited for
+/// good (sharding_scale, V7 R5 N50, 40% killed: 2,336 waits, 5 grows in
+/// 180 s, a sector stuck at 3 of 5). Overshoot from this rule costs
+/// storage, never data.
 fn grow_recheck(
     cov: &[u32],
     live_intents: &[(AgentId, ShrinkIntent)],
@@ -1300,14 +1612,18 @@ fn grow_recheck(
     own_id: &AgentId,
     range: (u32, u32),
     target_redundancy: u32,
-) -> bool {
+) -> Recheck {
     let mut eff = grow_view(cov, live_intents, own_id);
     for (id, intent) in live_grows {
         if id < own_id && overlaps(intent.vacate, range) {
             add_sectors(&mut eff, intent.vacate.0, intent.vacate.1);
         }
     }
-    min_over(&eff, range.0, range.1) < target_redundancy
+    if min_over(&eff, range.0, range.1) < target_redundancy {
+        Recheck::Proceed
+    } else {
+        Recheck::StandDown
+    }
 }
 
 /// Whether a peer last probed at `last` is due another probe.
@@ -1333,6 +1649,33 @@ fn grow_view(
         }
     }
     eff
+}
+
+/// Expanding-ring repair: the nearest ring g >= 2 whose level+g ancestor
+/// block holds a sector below `target`, not counting our own level+1
+/// parent block (our own block cannot be helped by our growth, and the
+/// sibling half is the ordinary grow check). Returns g and the ancestor
+/// block.
+fn repair_hole(
+    eff: &[u32],
+    home: u32,
+    level: u8,
+    target: u32,
+) -> Option<(u8, (u32, u32))> {
+    if level >= MAX_LEVEL {
+        return None;
+    }
+    let (p1s, p1e) = block(home, level + 1);
+    for g in 2..=(MAX_LEVEL - level) {
+        let (ps, pe) = block(home, level + g);
+        let short = (ps..pe)
+            .filter(|s| !(p1s..p1e).contains(s))
+            .any(|s| eff[s as usize] < target);
+        if short {
+            return Some((g, (ps, pe)));
+        }
+    }
+    None
 }
 
 /// Add one copy to every sector of `[start, end)`.
@@ -1473,6 +1816,29 @@ pub(crate) mod view_delay {
         DELAY_MS.store(delay.as_millis() as u64, Ordering::Relaxed);
     }
 
+    static PAUSED: std::sync::OnceLock<std::sync::Mutex<HashSet<AgentId>>> =
+        std::sync::OnceLock::new();
+
+    /// Pause or resume an agent's controller, to model a node that is
+    /// asleep (app closed, device suspended): a paused agent makes no
+    /// decisions at all. Process-wide, keyed by agent id.
+    pub(crate) fn set_paused(agent: AgentId, on: bool) {
+        let mut set =
+            PAUSED.get_or_init(Default::default).lock().expect("poison");
+        if on {
+            set.insert(agent);
+        } else {
+            set.remove(&agent);
+        }
+    }
+
+    /// Whether an agent's controller is paused.
+    pub(crate) fn paused(agent: &AgentId) -> bool {
+        PAUSED
+            .get()
+            .is_some_and(|s| s.lock().expect("poison").contains(agent))
+    }
+
     static IGNORE_UNRESPONSIVE: std::sync::atomic::AtomicBool =
         std::sync::atomic::AtomicBool::new(false);
 
@@ -1521,11 +1887,8 @@ pub(crate) mod view_delay {
         }
     }
 
-    type Snapshot = (
-        Timestamp,
-        Vec<Arc<AgentInfoSigned>>,
-        Vec<(AgentId, ShrinkIntent)>,
-    );
+    type Intents = Vec<(AgentId, ShrinkIntent)>;
+    type Snapshot = (Timestamp, Vec<Arc<AgentInfoSigned>>, Intents, Intents);
 
     #[derive(Debug, Default)]
     pub(crate) struct ViewDelay {
@@ -1537,19 +1900,20 @@ pub(crate) mod view_delay {
             &self,
             now: Timestamp,
             peers: Vec<Arc<AgentInfoSigned>>,
-            intents: Vec<(AgentId, ShrinkIntent)>,
-        ) -> (Vec<Arc<AgentInfoSigned>>, Vec<(AgentId, ShrinkIntent)>) {
+            intents: Intents,
+            grows: Intents,
+        ) -> (Vec<Arc<AgentInfoSigned>>, Intents, Intents) {
             let delay = Duration::from_millis(DELAY_MS.load(Ordering::Relaxed));
             let mut history = self.history.lock().expect("poisoned");
             if delay.is_zero() {
                 history.clear();
-                return (peers, intents);
+                return (peers, intents, grows);
             }
-            history.push_back((now, peers, intents));
+            history.push_back((now, peers, intents, grows));
             let Ok(cutoff) = now - delay else {
                 return history
                     .back()
-                    .map(|(_, p, i)| (p.clone(), i.clone()))
+                    .map(|(_, p, i, g)| (p.clone(), i.clone(), g.clone()))
                     .expect("just pushed");
             };
             // Keep the newest snapshot at or before the cutoff at the
@@ -1557,13 +1921,14 @@ pub(crate) mod view_delay {
             while history.len() >= 2 && history[1].0 <= cutoff {
                 history.pop_front();
             }
-            let (_, p, i) = &history[0];
-            let live = i
-                .iter()
-                .filter(|(_, intent)| intent.expires_at > now)
-                .cloned()
-                .collect();
-            (p.clone(), live)
+            let (_, p, i, g) = &history[0];
+            let live = |v: &Intents| -> Intents {
+                v.iter()
+                    .filter(|(_, intent)| intent.expires_at > now)
+                    .cloned()
+                    .collect()
+            };
+            (p.clone(), live(i), live(g))
         }
     }
 }
@@ -1784,6 +2149,28 @@ mod tests {
     /// the target counting us and every lower-id racer as gone. Higher-id
     /// racers and disjoint ones do not count.
     #[test]
+    fn repair_hole_finds_the_nearest_ring_outside_the_parent_block() {
+        let full = vec![5u32; NUM_SECTORS as usize];
+        // Nothing short: no hole.
+        assert_eq!(None, repair_hole(&full, 0, 0, 5));
+        // Short in the sibling half (sector 1, inside the level+1 parent
+        // block [0, 2)): the ordinary grow check's job, not a repair.
+        let mut e = full.clone();
+        e[1] = 4;
+        assert_eq!(None, repair_hole(&e, 0, 0, 5));
+        // Short at sector 2: first ring out, block [0, 4).
+        let mut e = full.clone();
+        e[2] = 4;
+        assert_eq!(Some((2, (0, 4))), repair_hole(&e, 0, 0, 5));
+        // Short at sector 300: only the full ring reaches it.
+        let mut e = full.clone();
+        e[300] = 4;
+        assert_eq!(Some((9, (0, NUM_SECTORS))), repair_hole(&e, 0, 0, 5));
+        // Already full: nothing to grow.
+        assert_eq!(None, repair_hole(&e, 0, MAX_LEVEL, 5));
+    }
+
+    #[test]
     fn room_alongside_counts_lower_racers_only() {
         let r = 3;
         let me = agent(b"mmm");
@@ -1812,30 +2199,49 @@ mod tests {
         assert!(!room_alongside(&thin, &one, &me, (0, 8), r));
     }
 
-    /// The grow re-check: grow only while the range is short, and a lower
-    /// id's announced grow counts as a copy already arriving, so of two
-    /// growers into a range one short, only the lower id grows.
+    /// The grow re-check counts lower-id growers only, and never waits.
     #[test]
-    fn grow_recheck_lets_only_the_lowest_grower_take_a_short_range() {
+    fn grow_recheck_counts_lower_growers_only() {
         let r = 3;
         let me = agent(b"mmm");
         let short = vec![r - 1; NUM_SECTORS as usize];
-        assert!(grow_recheck(&short, &[], &[], &me, (0, 8), r));
+        let check = |cov: &[u32], vac: &[(AgentId, ShrinkIntent)], grows| {
+            grow_recheck(cov, vac, grows, &me, (0, 8), r)
+        };
+        assert_eq!(check(&short, &[], &[]), Recheck::Proceed);
+        // One copy short and a lower id growing too: stand down.
         let lower = vec![(agent(b"aaa"), intent((0, 8)))];
-        assert!(!grow_recheck(&short, &[], &lower, &me, (0, 8), r));
+        assert_eq!(check(&short, &[], &lower), Recheck::StandDown);
+        // One copy short and only higher ids growing: the lowest goes,
+        // whatever they do (they stand down when they see us).
         let higher = vec![(agent(b"zzz"), intent((0, 8)))];
-        assert!(grow_recheck(&short, &[], &higher, &me, (0, 8), r));
+        assert_eq!(check(&short, &[], &higher), Recheck::Proceed);
+        let both = vec![
+            (agent(b"aaa"), intent((0, 8))),
+            (agent(b"zzz"), intent((0, 8))),
+        ];
+        assert_eq!(check(&short, &[], &both), Recheck::StandDown);
         let disjoint = vec![(agent(b"aaa"), intent((8, 16)))];
-        assert!(grow_recheck(&short, &[], &disjoint, &me, (0, 8), r));
+        assert_eq!(check(&short, &[], &disjoint), Recheck::Proceed);
+        // Two copies short: the two lowest go, a third does not.
+        let two_short = vec![r - 2; NUM_SECTORS as usize];
+        assert_eq!(check(&two_short, &[], &higher), Recheck::Proceed);
+        assert_eq!(check(&two_short, &[], &lower), Recheck::Proceed);
+        assert_eq!(check(&two_short, &[], &both), Recheck::Proceed);
+        let two_lower = vec![
+            (agent(b"aaa"), intent((0, 8))),
+            (agent(b"bbb"), intent((0, 8))),
+        ];
+        assert_eq!(check(&two_short, &[], &two_lower), Recheck::StandDown);
         // At the target there is nothing to repair...
         let full = vec![r; NUM_SECTORS as usize];
-        assert!(!grow_recheck(&full, &[], &[], &me, (0, 8), r));
+        assert_eq!(check(&full, &[], &[]), Recheck::StandDown);
         // ... unless another agent has announced it is leaving.
         let leaving = vec![(agent(b"bbb"), intent((0, 8)))];
-        assert!(grow_recheck(&full, &leaving, &[], &me, (0, 8), r));
+        assert_eq!(check(&full, &leaving, &[]), Recheck::Proceed);
         // Our own announced vacate is not counted against us.
         let own = vec![(me.clone(), intent((0, 8)))];
-        assert!(!grow_recheck(&full, &own, &[], &me, (0, 8), r));
+        assert_eq!(check(&full, &own, &[]), Recheck::StandDown);
     }
 
     /// Critical repair: one copy or none left, never two.

@@ -82,6 +82,23 @@ pub trait PeerMetaStore: 'static + Send + Sync + std::fmt::Debug {
         })
     }
 
+    /// Remove a peer URL's unresponsive mark, if it has one.
+    ///
+    /// Called when the peer is heard from again, so a peer that was away
+    /// briefly is not left out until the mark's expiry.
+    fn clear_unresponsive(&self, peer: Url) -> BoxFuture<'_, K2Result<()>> {
+        Box::pin(async move {
+            if self.get_unresponsive(peer.clone()).await?.is_some() {
+                self.delete(
+                    peer,
+                    format!("{KEY_PREFIX_ROOT}:{META_KEY_UNRESPONSIVE}"),
+                )
+                .await?;
+            }
+            Ok(())
+        })
+    }
+
     /// Delete a key-value pair for a given space and peer.
     fn delete(&self, peer: Url, key: String) -> BoxFuture<'_, K2Result<()>>;
 }
