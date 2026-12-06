@@ -109,17 +109,24 @@ impl<S: tracing::Subscriber> Layer<S> for Recorder {
                 match field.name() {
                     "agent" => self.agent = format!("{value:?}"),
                     "message" => self.message = format!("{value:?}"),
-                    other => self.rest.push((other.into(), format!("{value:?}"))),
+                    other => {
+                        self.rest.push((other.into(), format!("{value:?}")))
+                    }
                 }
             }
         }
         let mut f = Fields::default();
         event.record(&mut f);
-        if f.message.contains("grow") || f.message.contains("repair") {
-            grow_log()
-                .lock()
-                .unwrap()
-                .push((f.agent.clone(), f.message.clone(), f.rest));
+        if f.message.contains("grow")
+            || f.message.contains("repair")
+            || f.message.contains("sync")
+            || f.message.contains("shrink view")
+        {
+            grow_log().lock().unwrap().push((
+                f.agent.clone(),
+                f.message.clone(),
+                f.rest,
+            ));
         }
         self.0.lock().unwrap().push((f.agent, f.message));
     }

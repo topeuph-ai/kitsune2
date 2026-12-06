@@ -106,6 +106,37 @@ impl K2Gossip {
                     )
                     .await?;
 
+                // Diagnosis (sharding_scale's copy-freeze report): how far
+                // a round started by a node still growing its arc gets.
+                #[cfg(feature = "sharding")]
+                if let Some(a) =
+                    self.local_agent_store.get_all().await?.into_iter().find(
+                        |a| a.get_cur_storage_arc() != a.get_tgt_storage_arc(),
+                    )
+                {
+                    let step = match &next_action {
+                        DhtSnapshotNextAction::Identical => "identical",
+                        DhtSnapshotNextAction::CannotCompare => {
+                            "cannot compare"
+                        }
+                        DhtSnapshotNextAction::NewSnapshot(
+                            DhtSnapshot::DiscSectors { .. },
+                        ) => "disc mismatch",
+                        DhtSnapshotNextAction::NewSnapshot(
+                            DhtSnapshot::RingSectorDetails { .. },
+                        ) => "ring mismatch",
+                        _ => "other",
+                    };
+                    tracing::debug!(
+                        target: "kitsune2_gossip::sharding::sync",
+                        agent = ?a.agent(),
+                        peer = %from_peer,
+                        step,
+                        common = common_arc_set.covered_sector_count(),
+                        "sharding: sync round step"
+                    );
+                }
+
                 // Then pick an appropriate response message based on the snapshot
                 match next_action {
                     DhtSnapshotNextAction::Identical => {

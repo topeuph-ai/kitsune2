@@ -65,7 +65,7 @@ pub use controller::K2Sharding;
 pub(crate) use controller::view_delay::{
     set as view_delay_set,
     set_ignore_unresponsive as view_delay_ignore_unresponsive,
-    set_schedule as announce_schedule_set,
+    set_paused as view_delay_set_paused, set_schedule as announce_schedule_set,
 };
 
 /// The module name for use when registering as a module handler.

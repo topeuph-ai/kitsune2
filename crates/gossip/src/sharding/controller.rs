@@ -43,6 +43,9 @@ struct AgentControl {
     shrink_acc: Duration,
     /// How long an expanding-repair hole has been seen continuously.
     repair_acc: Duration,
+    /// Time since the last shrink-view diagnostic (tests only).
+    #[cfg(any(test, feature = "test-utils"))]
+    view_log_acc: Duration,
     /// An announced, not yet executed, shrink.
     pending: Option<PendingShrink>,
     /// An announced, not yet executed, grow (V7 coordinated growth). Its
@@ -363,6 +366,11 @@ impl K2Sharding {
         // tried (V7b) and gave 126 and 382 shrinks below target within
         // the grace after kills in the chaos soak, against 0 without it.
         for agent in &local_agents {
+            // Tests can put a node to sleep (sharding_churn).
+            #[cfg(any(test, feature = "test-utils"))]
+            if view_delay::paused(agent.agent()) {
+                continue;
+            }
             // The declared redundancy this agent sees around itself:
             // remote peers plus sibling local agents, excluding itself.
             let mut shrink_cov = shrink_base_cov.clone();
@@ -389,8 +397,35 @@ impl K2Sharding {
                         pending: None,
                         pending_grow: None,
                         syncing_grow: None,
+                        #[cfg(any(test, feature = "test-utils"))]
+                        view_log_acc: Duration::ZERO,
                     }
                 });
+
+            // Diagnostic: what the shrink decision sees, every 10 s.
+            #[cfg(any(test, feature = "test-utils"))]
+            {
+                ctl.view_log_acc += elapsed;
+                if ctl.declared_level > 0
+                    && ctl.view_log_acc >= Duration::from_secs(10)
+                {
+                    ctl.view_log_acc = Duration::ZERO;
+                    let (vs, ve) = vacate_half(ctl.home, ctl.declared_level);
+                    tracing::debug!(
+                        agent = ?agent.agent(),
+                        level = ctl.declared_level,
+                        target = ctl.target_level,
+                        shrink_min = min_over(&shrink_cov, vs, ve),
+                        grow_min = min_over(&grow_cov, vs, ve),
+                        peers = peers.len(),
+                        marked = gone.len() - own_ids.len(),
+                        visible = visible_peers,
+                        lag_ms = lag.as_millis() as u64,
+                        pending = ctl.pending.is_some(),
+                        "sharding: shrink view"
+                    );
+                }
+            }
 
             self.tick_agent(
                 agent,
@@ -594,7 +629,12 @@ impl K2Sharding {
         // sibling half, in nobody's reach one doubling up.
         if cfg.expanding_repair && !grow_cond && ctl.pending.is_none() {
             let eff = grow_view(&grow_cov, live_intents, agent.agent());
-            match repair_hole(&eff, ctl.home, ctl.declared_level, cfg.target_redundancy) {
+            match repair_hole(
+                &eff,
+                ctl.home,
+                ctl.declared_level,
+                cfg.target_redundancy,
+            ) {
                 Some((g, range)) => {
                     ctl.repair_acc += elapsed;
                     let need = grow_need
@@ -608,8 +648,16 @@ impl K2Sharding {
                             end = range.1,
                             "sharding: expanding repair"
                         );
-                        self.grow(agent, ctl, &grow_cov, live_intents, lag, now, range)
-                            .await;
+                        self.grow(
+                            agent,
+                            ctl,
+                            &grow_cov,
+                            live_intents,
+                            lag,
+                            now,
+                            range,
+                        )
+                        .await;
                         return;
                     }
                 }
@@ -695,6 +743,7 @@ impl K2Sharding {
     /// The grow decision. V6: grow at once. V7 (`coordinated_growth`):
     /// announce the range and re-check after a wait, unless a sector of it
     /// is down to one copy or none, which is repaired at once.
+    #[allow(clippy::too_many_arguments)]
     async fn grow(
         &self,
         agent: &DynLocalAgent,
@@ -1765,6 +1814,29 @@ pub(crate) mod view_delay {
     /// this process. Zero turns it off.
     pub(crate) fn set(delay: Duration) {
         DELAY_MS.store(delay.as_millis() as u64, Ordering::Relaxed);
+    }
+
+    static PAUSED: std::sync::OnceLock<std::sync::Mutex<HashSet<AgentId>>> =
+        std::sync::OnceLock::new();
+
+    /// Pause or resume an agent's controller, to model a node that is
+    /// asleep (app closed, device suspended): a paused agent makes no
+    /// decisions at all. Process-wide, keyed by agent id.
+    pub(crate) fn set_paused(agent: AgentId, on: bool) {
+        let mut set =
+            PAUSED.get_or_init(Default::default).lock().expect("poison");
+        if on {
+            set.insert(agent);
+        } else {
+            set.remove(&agent);
+        }
+    }
+
+    /// Whether an agent's controller is paused.
+    pub(crate) fn paused(agent: &AgentId) -> bool {
+        PAUSED
+            .get()
+            .is_some_and(|s| s.lock().expect("poison").contains(agent))
     }
 
     static IGNORE_UNRESPONSIVE: std::sync::atomic::AtomicBool =

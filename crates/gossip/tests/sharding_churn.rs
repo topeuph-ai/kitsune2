@@ -1,0 +1,556 @@
+//! Churn on real code: nodes leave and come back all the time, as in
+//! deployed peer-to-peer networks, with one burst on top.
+//!
+//! Rates (agreed 2026-12-05, from published churn studies scaled to
+//! kitsune2's own clocks, not to their hours): every second each online
+//! node leaves with probability CHURN_P_PERMILLE/1000 (default 10). An
+//! absence is short (2-10 s, 50%), medium (30-120 s, 48%) or permanent
+//! (2%). That keeps roughly 25-30% of nodes offline at a time. At
+//! CHURN_BURST_AT_S (default 300) a further CHURN_BURST_PCT (default 20)
+//! of the online nodes leave together for 60-120 s, like an outage or a
+//! network split. A returning node comes back as itself, with its data.
+//!
+//! CHURN_MODE: `asleep` (default; app closed or device suspended: the node
+//! does nothing while away) or `netloss` (the node keeps running but can
+//! reach no one, so it marks its peers unresponsive and decides alone).
+//!
+//! Measured every 500 ms during CHURN_S (default 600) seconds of churn:
+//! - unavailable: sectors with no ONLINE holder (data that exists but
+//!   cannot be reached right now), as sector-seconds and the worst moment;
+//! - below R: sectors with fewer than R online holders, sector-seconds;
+//! - copied: sectors added to any node's declared arc (each one is a
+//!   sector's data copied in), the cost of repair;
+//! - stored: mean total declared sectors, against the floor R x 512;
+//! - lost: sectors with no holder left among nodes that will return.
+//!
+//! Then everyone due back returns and the network gets CHURN_TAIL_S
+//! (default 90) seconds to recover. During that tail the test reports,
+//! each minute and at the end, which nodes could still shrink and what
+//! the controller saw when it did not ("shrink view").
+//!
+//! The network counts as settled before churn starts only when every
+//! sector is at R, the layout has been stable for 15 s, and total storage
+//! is within 1.5x the floor (so a network still at the full arc does not
+//! pass).
+//!
+//! A node back from an absence re-handshakes with each peer it contacts,
+//! as a real reconnect would, so clear-on-contact can lift the peer's
+//! unresponsive mark. CHURN_CLEAR=0 turns clear-on-contact off.
+//!
+//! Rule as in sharding_scale: CHURN_RULE default|v7, CHURN_TARGET (5),
+//! CHURN_REPAIR=1 for V4, CHURN_NODES (50), CHURN_SEED.
+#![cfg(feature = "sharding")]
+
+mod common;
+
+use common::*;
+use kitsune2_api::{AgentInfoSigned, DhtArc, Url};
+use kitsune2_core::factories::{OfflineKind, set_mem_transport_offline};
+use kitsune2_gossip::harness::{
+    K2GossipFunctionalTestFactory, set_sharding_paused,
+};
+use kitsune2_gossip::{K2GossipConfig, K2ShardingConfig};
+use kitsune2_test_utils::space::TEST_SPACE_ID;
+use std::sync::Arc;
+use std::time::Duration;
+
+fn env<T: std::str::FromStr>(key: &str, default: T) -> T {
+    std::env::var(key)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
+fn config(target: u32, v7: bool, repair: bool) -> K2ShardingConfig {
+    K2ShardingConfig {
+        target_redundancy: target,
+        clamp_min_peers: 2,
+        check_interval_ms: 100,
+        grow_persistence: 1.0,
+        shrink_persistence: 4.0,
+        intent_wait: 2.5,
+        intent_min_wait_ms: 1_000,
+        lag_floor_ms: 250,
+        lag_ceiling_ms: 2_000,
+        agentinfo_encoding: false,
+        patient_lowest: true,
+        withdraw_on_stand_down: true,
+        require_recent_contact: recent_contact(),
+        forgive_returned: true,
+        announce_alongside: true,
+        coordinated_growth: v7,
+        critical_repair: true,
+        expanding_repair: repair,
+        repair_stagger: 2.0,
+        pinned: false,
+        probe_sibling_holders: probe_holders(),
+        probe_interval_ms: 1_000,
+    }
+}
+
+/// Seeded xorshift, so the churn schedule repeats for a given seed.
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    /// Uniform in [0, 1).
+    fn unit(&mut self) -> f64 {
+        (self.next() >> 11) as f64 / (1u64 << 53) as f64
+    }
+    fn between(&mut self, lo: f64, hi: f64) -> f64 {
+        lo + (hi - lo) * self.unit()
+    }
+}
+
+/// One node's churn state.
+struct Slot {
+    url: Url,
+    agent: kitsune2_api::AgentId,
+    /// None: online. Some(None): gone for good. Some(Some(t)): back at t.
+    away: Option<Option<tokio::time::Instant>>,
+}
+
+fn width(r: Option<(u32, u32)>) -> u32 {
+    r.map_or(0, |(s, e)| e - s)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "churn test, run by hand"]
+async fn churn() {
+    let _serial = SERIAL.lock().await;
+    let n: usize = env("CHURN_NODES", 50);
+    let target: u32 = env("CHURN_TARGET", 5);
+    let rule = std::env::var("CHURN_RULE").unwrap_or("v7".into());
+    let repair = std::env::var("CHURN_REPAIR").is_ok_and(|v| v == "1");
+    let mode = std::env::var("CHURN_MODE").unwrap_or("asleep".into());
+    // Lift a peer's unresponsive mark when it reconnects (kitsune2_api
+    // clear-on-contact; the mem transport re-handshakes on return).
+    let clear = env("CHURN_CLEAR", 1u8) == 1;
+    kitsune2_api::set_clear_on_contact(clear);
+    let kind = if mode == "netloss" {
+        OfflineKind::NetworkLost
+    } else {
+        OfflineKind::Asleep
+    };
+    let churn_s: u64 = env("CHURN_S", 600);
+    let tail_s: u64 = env("CHURN_TAIL_S", 90);
+    let p_leave: f64 = env::<f64>("CHURN_P_PERMILLE", 10.0) / 1000.0;
+    let burst_at: u64 = env("CHURN_BURST_AT_S", 300);
+    let burst_pct: f64 = env("CHURN_BURST_PCT", 20.0);
+    let seed: u64 = env("CHURN_SEED", 0);
+    let seed = if seed == 0 {
+        u64::from_le_bytes(
+            kitsune2_test_utils::random_bytes(8)[..8]
+                .try_into()
+                .unwrap(),
+        ) | 1
+    } else {
+        seed
+    };
+    let mut rng = Rng(seed);
+    let label = format!(
+        "{rule}{}{} R={target} N={n} {mode} seed={seed}",
+        if repair { "+V4" } else { "" },
+        if clear { "" } else { " no-clear" }
+    );
+
+    let factory = K2GossipFunctionalTestFactory::create(
+        TEST_SPACE_ID,
+        true,
+        Some(K2GossipConfig {
+            initiate_interval_ms: 250,
+            min_initiate_interval_ms: 250,
+            initial_initiate_interval_ms: 100,
+            initiate_jitter_ms: 100,
+            ..Default::default()
+        }),
+    )
+    .await
+    .with_sharding_config(config(target, rule == "v7", repair));
+    let mut harnesses = Vec::new();
+    let mut infos: Vec<Arc<AgentInfoSigned>> = Vec::new();
+    for _ in 0..n {
+        let node = factory.new_instance().await;
+        seed_ops(&node).await;
+        infos.push(node.join_local_agent(DhtArc::FULL).await);
+        harnesses.push(node);
+    }
+    for node in &harnesses {
+        node.space.peer_store().insert(infos.clone()).await.unwrap();
+    }
+    let all: Vec<_> = harnesses.iter().collect();
+
+    // Settle: every sector at R and the layout unchanged for 15 s (at
+    // most 400 s).
+    let t0 = tokio::time::Instant::now();
+    let mut last = Vec::new();
+    let mut stable_since = t0;
+    loop {
+        let view = agents(&all).await;
+        let ranges: Vec<_> = view.iter().map(|(_, _, r)| *r).collect();
+        if ranges != last {
+            last = ranges;
+            stable_since = tokio::time::Instant::now();
+        }
+        let min = *coverage(&view).iter().min().unwrap();
+        let stored: u32 = view.iter().map(|(_, _, r)| width(*r)).sum();
+        // Settled means sharded: at R everywhere, unchanged for 15 s, and
+        // storage near the floor. (Without the storage check, a network
+        // that has not started shrinking yet, every node still at the full
+        // arc, passes as settled.)
+        let near_floor = stored <= target * 512 * 3 / 2;
+        if (min >= target
+            && near_floor
+            && stable_since.elapsed() >= Duration::from_secs(15))
+            || t0.elapsed() >= Duration::from_secs(400)
+        {
+            println!(
+                "CHURN {label}: settled {} at {:.0}s, stored {stored} (floor {})",
+                min >= target && near_floor,
+                t0.elapsed().as_secs_f64(),
+                target * 512
+            );
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+
+    let mut slots: Vec<Slot> = infos
+        .iter()
+        .map(|i| Slot {
+            url: i.url.clone().unwrap(),
+            agent: i.agent.clone(),
+            away: None,
+        })
+        .collect();
+    let go = |s: &mut Slot, back: Option<tokio::time::Instant>| {
+        set_mem_transport_offline(&s.url, Some(kind));
+        if kind == OfflineKind::Asleep {
+            set_sharding_paused(s.agent.clone(), true);
+        }
+        s.away = Some(back);
+    };
+    let come_back = |s: &mut Slot| {
+        set_mem_transport_offline(&s.url, None);
+        set_sharding_paused(s.agent.clone(), false);
+        s.away = None;
+    };
+
+    let start = tokio::time::Instant::now();
+    let (mut short, mut medium, mut permanent, mut burst_n) = (0, 0, 0, 0);
+    let mut burst_done = false;
+    let (mut unavail_ss, mut below_ss, mut offline_ss) =
+        (0.0f64, 0.0f64, 0.0f64);
+    let mut worst_unavail = 0usize;
+    let mut any_unavail_s = 0.0f64;
+    let mut copied: u64 = 0;
+    let mut stored_sum = 0.0f64;
+    let mut samples = 0u64;
+    let mut worst_lost = 0usize;
+    let mut prev_w: Vec<u32> = agents(&all)
+        .await
+        .iter()
+        .map(|(_, _, r)| width(*r))
+        .collect();
+    let mut next_second = start;
+    let mut next_report = start + Duration::from_secs(60);
+    let dt = 0.5;
+
+    while start.elapsed() < Duration::from_secs(churn_s) {
+        let now = tokio::time::Instant::now();
+        if now >= next_second {
+            next_second += Duration::from_secs(1);
+            for s in slots.iter_mut() {
+                match s.away {
+                    Some(Some(t)) if now >= t => come_back(s),
+                    None if rng.unit() < p_leave => {
+                        let u = rng.unit();
+                        if u < 0.50 {
+                            short += 1;
+                            let d = rng.between(2.0, 10.0);
+                            go(s, Some(now + Duration::from_secs_f64(d)));
+                        } else if u < 0.98 {
+                            medium += 1;
+                            let d = rng.between(30.0, 120.0);
+                            go(s, Some(now + Duration::from_secs_f64(d)));
+                        } else {
+                            permanent += 1;
+                            go(s, None);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !burst_done && start.elapsed() >= Duration::from_secs(burst_at) {
+                burst_done = true;
+                let online: Vec<usize> =
+                    (0..n).filter(|&i| slots[i].away.is_none()).collect();
+                let k =
+                    (online.len() as f64 * burst_pct / 100.0).round() as usize;
+                let mut pick = online;
+                for i in 0..k {
+                    let j = i + (rng.next() as usize) % (pick.len() - i);
+                    pick.swap(i, j);
+                }
+                for &i in &pick[..k] {
+                    let d = rng.between(60.0, 120.0);
+                    go(&mut slots[i], Some(now + Duration::from_secs_f64(d)));
+                }
+                burst_n = k;
+                println!(
+                    "  burst at {:.0}s: {k} of {} online nodes leave for 60-120 s",
+                    start.elapsed().as_secs_f64(),
+                    pick.len()
+                );
+            }
+        }
+
+        // Measure.
+        let view = agents(&all).await;
+        let w: Vec<u32> = view.iter().map(|(_, _, r)| width(*r)).collect();
+        for (a, b) in prev_w.iter().zip(&w) {
+            if b > a {
+                copied += (b - a) as u64;
+            }
+        }
+        prev_w = w.clone();
+        stored_sum += w.iter().sum::<u32>() as f64;
+        samples += 1;
+        let online_view: Vec<AgentView> = view
+            .iter()
+            .zip(&slots)
+            .filter(|(_, s)| s.away.is_none())
+            .map(|(v, _)| v.clone())
+            .collect();
+        let cov_on = coverage(&online_view);
+        let zero = cov_on.iter().filter(|&&c| c == 0).count();
+        let below = cov_on.iter().filter(|&&c| c < target).count();
+        unavail_ss += zero as f64 * dt;
+        below_ss += below as f64 * dt;
+        if zero > 0 {
+            any_unavail_s += dt;
+        }
+        worst_unavail = worst_unavail.max(zero);
+        offline_ss +=
+            slots.iter().filter(|s| s.away.is_some()).count() as f64 * dt;
+        // Lost: no holder among nodes that will come back.
+        let keep_view: Vec<AgentView> = view
+            .iter()
+            .zip(&slots)
+            .filter(|(_, s)| !matches!(s.away, Some(None)))
+            .map(|(v, _)| v.clone())
+            .collect();
+        let lost = coverage(&keep_view).iter().filter(|&&c| c == 0).count();
+        worst_lost = worst_lost.max(lost);
+
+        if now >= next_report {
+            next_report += Duration::from_secs(60);
+            println!(
+                "  t={:>4.0}s: offline {}, unavailable now {zero}, below R now {below}, copied so far {copied}, stored {}",
+                start.elapsed().as_secs_f64(),
+                slots.iter().filter(|s| s.away.is_some()).count(),
+                w.iter().sum::<u32>()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+
+    // Tail: everyone due back returns; watch the recovery.
+    for s in slots.iter_mut() {
+        if matches!(s.away, Some(Some(_))) {
+            come_back(s);
+        }
+    }
+    // Record sharding events from here on only (the churn phase would
+    // pile up millions of probe events).
+    let ev = events();
+    let tail = tokio::time::Instant::now();
+    let mut next_tail_report = tail + Duration::from_secs(60);
+    let mut back_at: Option<f64> = None;
+    let (mut below_end, mut stored_end) = (0usize, 0u32);
+    while tail.elapsed() < Duration::from_secs(tail_s) {
+        let view = agents(&all).await;
+        let online_view: Vec<AgentView> = view
+            .iter()
+            .zip(&slots)
+            .filter(|(_, s)| s.away.is_none())
+            .map(|(v, _)| v.clone())
+            .collect();
+        let w: Vec<u32> = view.iter().map(|(_, _, r)| width(*r)).collect();
+        for (a, b) in prev_w.iter().zip(&w) {
+            if b > a {
+                copied += (b - a) as u64;
+            }
+        }
+        prev_w = w;
+        let cov = coverage(&online_view);
+        below_end = cov.iter().filter(|&&c| c < target).count();
+        stored_end = online_view.iter().map(|(_, _, r)| width(*r)).sum();
+        if below_end == 0 && back_at.is_none() {
+            back_at = Some(tail.elapsed().as_secs_f64());
+        }
+        if tokio::time::Instant::now() >= next_tail_report {
+            next_tail_report += Duration::from_secs(60);
+            let (mid, _) = mid_grow(&all).await;
+            println!(
+                "  tail t={:.0}s: stored {stored_end}, could shrink {}, mid-grow {}, events {}",
+                tail.elapsed().as_secs_f64(),
+                could_shrink(&online_view, target).len(),
+                mid.len(),
+                tally(&ev.lock().unwrap(), None),
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    // Why storage stays up: for every online node whose vacate half could
+    // safely go, is it mid-grow (the controller decides nothing until its
+    // arc catches up) and what did it do during the tail?
+    {
+        let view = agents(&all).await;
+        let online_view: Vec<AgentView> = view
+            .iter()
+            .zip(&slots)
+            .filter(|(_, s)| s.away.is_none())
+            .map(|(v, _)| v.clone())
+            .collect();
+        let could = could_shrink(&online_view, target);
+        let (mid, arcs) = mid_grow(&all).await;
+        let evs = ev.lock().unwrap().clone();
+        let n_mid = could.iter().filter(|id| mid.contains(*id)).count();
+        println!(
+            "  TAILEND could shrink {} (of {} online), of which mid-grow {n_mid}; all tail events: {}",
+            could.len(),
+            online_view.len(),
+            tally(&evs, None)
+        );
+        // The last shrink view of every online node at the full arc.
+        let glog = grow_log().lock().unwrap().clone();
+        let field = |r: &Vec<(String, String)>, k: &str| {
+            r.iter()
+                .find(|(f, _)| f == k)
+                .map_or("?".to_string(), |(_, v)| v.clone())
+        };
+        let mut hist: std::collections::BTreeMap<String, usize> =
+            Default::default();
+        for id in &could {
+            if let Some((_, _, r)) = glog
+                .iter()
+                .rev()
+                .find(|(a, m, _)| a == id && m.contains("shrink view"))
+            {
+                *hist
+                    .entry(format!(
+                        "shrink_min {} grow_min {} marked {} visible {}",
+                        field(r, "shrink_min"),
+                        field(r, "grow_min"),
+                        field(r, "marked"),
+                        field(r, "visible")
+                    ))
+                    .or_default() += 1;
+            }
+        }
+        for (k, c) in &hist {
+            println!("  SHRINKVIEW x{c}: {k}");
+        }
+        for id in could.iter().take(5) {
+            if let Some((_, _, r)) = glog
+                .iter()
+                .rev()
+                .find(|(a, m, _)| a == id && m.contains("shrink view"))
+            {
+                println!("  VIEW {} {:?}", &id[..id.len().min(14)], r);
+            }
+        }
+        for id in could.iter().take(12) {
+            println!(
+                "  TAILNODE {} arcs {} events: {}",
+                &id[..id.len().min(14)],
+                arcs.iter()
+                    .find(|(a, _)| a == id)
+                    .map_or("?".into(), |(_, x)| x.clone()),
+                tally(&evs, Some(id))
+            );
+        }
+    }
+    for s in slots.iter_mut() {
+        if s.away.is_some() {
+            come_back(s);
+        }
+    }
+
+    let secs = churn_s as f64;
+    let departures = short + medium + permanent;
+    println!(
+        "CHURN {label}: {secs:.0}s churn; offline on average {:.0}%; departures {departures} \
+         (short {short}, medium {medium}, permanent {permanent}), burst {burst_n}; \
+         unavailable {:.0} sector-s (some sector unreachable {:.0}% of the time, worst {worst_unavail} at once); \
+         below R {:.0} sector-s; copied {copied} sectors ({:.1} per departure); \
+         mean stored {:.0} (floor {}); lost {worst_lost}; \
+         after all return: back at R {}, below R {below_end}, stored {stored_end}",
+        100.0 * offline_ss / (secs * n as f64),
+        unavail_ss,
+        100.0 * any_unavail_s / secs,
+        below_ss,
+        copied as f64 / departures.max(1) as f64,
+        stored_sum / samples.max(1) as f64,
+        target * 512,
+        back_at.map_or(format!("no, after {tail_s}s"), |t| format!("{t:.0}s")),
+    );
+}
+
+/// Agents whose current arc has not reached its target, and every
+/// agent's "cur -> tgt" sector ranges.
+async fn mid_grow(
+    nodes: &[&kitsune2_gossip::harness::K2GossipFunctionalTestHarness],
+) -> (Vec<String>, Vec<(String, String)>) {
+    let mut mid = Vec::new();
+    let mut arcs = Vec::new();
+    for node in nodes {
+        for a in node.space.local_agent_store().get_all().await.unwrap() {
+            let id = format!("{:?}", a.agent());
+            let cur = sectors(a.get_cur_storage_arc());
+            let tgt = sectors(a.get_tgt_storage_arc());
+            if cur != tgt {
+                mid.push(id.clone());
+            }
+            arcs.push((id, format!("{cur:?}->{tgt:?}")));
+        }
+    }
+    (mid, arcs)
+}
+
+/// Count shrink- and grow-related events, for one agent or all.
+fn tally(evs: &[(String, String)], agent: Option<&String>) -> String {
+    const KINDS: [(&str, &str); 11] = [
+        ("announcing shrink", "shrink-announce"),
+        ("executed polite shrink", "shrink-done"),
+        ("shrink intent cancelled", "shrink-cancel"),
+        ("peer loss detected", "brake"),
+        ("lowest racer waiting", "racer-wait"),
+        ("growing target arc", "grow"),
+        ("announcing grow", "grow-announce"),
+        ("stood down", "grow-standdown"),
+        ("expanding repair", "repair"),
+        ("critical repair", "critical"),
+        ("counting returned peers", "returned"),
+    ];
+    let mut out = Vec::new();
+    for (pat, name) in KINDS {
+        let c = evs
+            .iter()
+            .filter(|(a, m)| m.contains(pat) && agent.is_none_or(|x| a == x))
+            .count();
+        if c > 0 {
+            out.push(format!("{name} {c}"));
+        }
+    }
+    if out.is_empty() {
+        "none".into()
+    } else {
+        out.join(", ")
+    }
+}

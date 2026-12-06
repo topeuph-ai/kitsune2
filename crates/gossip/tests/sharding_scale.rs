@@ -16,7 +16,9 @@
 //!   settling: estimate over 10,000 random draws how often killing that
 //!   share of nodes leaves a sector with no live holder (the simulator's
 //!   loss measure), then kill one random set for real and watch recovery
-//!   for SCALE_RECOVER_S (default 300) seconds.
+//!   for SCALE_RECOVER_S (default 300) seconds. SCALE_KILL2_PCT (default
+//!   0) adds a second wave: that share of the original nodes, killed from
+//!   the survivors SCALE_KILL2_AFTER_S (default 30) seconds after the first.
 //!
 //! Prints progress every 30 s and a summary line. Asserts nothing about
 //! speed; fails only if a sector drops below the target after every sector
@@ -210,8 +212,11 @@ async fn scale() {
             let secs = start.elapsed().as_secs_f64();
             for (i, node) in nodes.iter().enumerate() {
                 lag_sum[i] += node_lag(node).await;
-                for agent in node.space.local_agent_store().get_all().await.unwrap() {
-                    let w = sectors(agent.get_cur_storage_arc()).map_or(0, |(s, e)| e - s);
+                for agent in
+                    node.space.local_agent_store().get_all().await.unwrap()
+                {
+                    let w = sectors(agent.get_cur_storage_arc())
+                        .map_or(0, |(s, e)| e - s);
                     if track[i].last().map(|x| x.1) != Some(w) {
                         track[i].push((secs, w));
                     }
@@ -273,7 +278,8 @@ async fn scale() {
         count(STOOD_DOWN),
         count(GREW) + count(GROW_EXECUTED) + count(CRITICAL_REPAIR),
     );
-    let lag: Vec<f64> = lag_sum.iter().map(|s| s / lag_n.max(1) as f64).collect();
+    let lag: Vec<f64> =
+        lag_sum.iter().map(|s| s / lag_n.max(1) as f64).collect();
     id_effect(&nodes, &rule, &lag).await;
     report_tracks(&rule, &track);
     report_grows(&rule, target, &grows_seen);
@@ -339,12 +345,11 @@ async fn stuck_report(
                 let is_dead = dead_ids.contains(&format!("{:?}", p.agent));
                 if is_dead {
                     dead_known += 1;
-                    if let Some(url) = p.url.clone() {
-                        if let Ok(Some(_)) =
+                    if let Some(url) = p.url.clone()
+                        && let Ok(Some(_)) =
                             node.peer_meta_store.get_unresponsive(url).await
-                        {
-                            dead_marked += 1;
-                        }
+                    {
+                        dead_marked += 1;
                     }
                 }
                 if covers {
@@ -365,12 +370,12 @@ async fn stuck_report(
             for p in node.space.peer_store().get_all().await.unwrap() {
                 let id = format!("{:?}", p.agent);
                 if dead_ids.contains(&id)
-                    && sectors(p.storage_arc).is_some_and(|(a, b)| a <= s as u32 && (s as u32) < b)
+                    && sectors(p.storage_arc)
+                        .is_some_and(|(a, b)| a <= s as u32 && (s as u32) < b)
                     && !dead_holders.iter().any(|(d, _)| *d == id)
+                    && let Some(u) = p.url.clone()
                 {
-                    if let Some(u) = p.url.clone() {
-                        dead_holders.push((id, u));
-                    }
+                    dead_holders.push((id, u));
                 }
             }
         }
@@ -386,13 +391,17 @@ async fn stuck_report(
                     }
                 }
             }
-            let could_grow = sib.is_some_and(|(a, b)| a <= s as u32 && (s as u32) < b);
+            let could_grow =
+                sib.is_some_and(|(a, b)| a <= s as u32 && (s as u32) < b);
             if could_grow {
                 growers += 1;
             }
             let mut all = true;
             for (j, (_, u)) in dead_holders.iter().enumerate() {
-                let m = matches!(node.peer_meta_store.get_unresponsive(u.clone()).await, Ok(Some(_)));
+                let m = matches!(
+                    node.peer_meta_store.get_unresponsive(u.clone()).await,
+                    Ok(Some(_))
+                );
                 if m {
                     marked_by[j] += 1;
                 } else {
@@ -449,13 +458,65 @@ async fn stuck_report(
                 &id[..id.len().min(14)],
                 mine.len()
             );
-            for (_, m, f) in mine.iter().rev().take(4).rev() {
+            let (sync, rest): (Vec<_>, Vec<_>) = mine
+                .iter()
+                .copied()
+                .partition(|(_, m, _)| m.starts_with("sharding: sync"));
+            for (_, m, f) in rest.iter().rev().take(3).rev() {
                 println!("      {m} {f:?}");
+            }
+            if mid {
+                // Copy-freeze summary: rounds this node started, how far
+                // they got, how many partners, and its last arc update.
+                let field = |f: &Vec<(String, String)>, k: &str| {
+                    f.iter()
+                        .find(|(n, _)| n == k)
+                        .map(|(_, v)| v.clone())
+                        .unwrap_or_default()
+                };
+                let mut hist: std::collections::BTreeMap<String, usize> =
+                    Default::default();
+                let mut partners = std::collections::HashSet::new();
+                for (_, m, f) in &sync {
+                    let key = match m.as_str() {
+                        "sharding: sync initiate" => {
+                            partners.insert(field(f, "peer"));
+                            format!(
+                                "initiate {}",
+                                if field(f, "started").starts_with("Ok(true") {
+                                    "ok"
+                                } else {
+                                    "not started"
+                                }
+                            )
+                        }
+                        "sharding: sync round step" => format!(
+                            "step {}",
+                            field(f, "step").trim_matches('"')
+                        ),
+                        other => other
+                            .trim_start_matches("sharding: sync ")
+                            .to_string(),
+                    };
+                    *hist.entry(key).or_default() += 1;
+                }
+                println!(
+                    "      SYNC since kill: {hist:?}; distinct partners {}",
+                    partners.len()
+                );
+                if let Some((_, _, f)) = sync
+                    .iter()
+                    .rev()
+                    .find(|(_, m, _)| m == "sharding: sync arc update attempt")
+                {
+                    println!("      SYNC last arc update: {f:?}");
+                }
             }
         }
     }
     let ev = events().lock().unwrap()[ev0..].to_vec();
-    let mut hist: std::collections::BTreeMap<String, usize> = Default::default();
+    let mut hist: std::collections::BTreeMap<String, usize> =
+        Default::default();
     for (_, m) in ev {
         *hist.entry(m).or_default() += 1;
     }
@@ -509,34 +570,95 @@ async fn dieoff(
          a sector with no holder in {:.1}% of {draws} draws (mean {:.1} \
          sectors when it does); stored {stored}",
         100.0 * lossy as f64 / draws as f64,
-        if lossy > 0 { orphan_sum as f64 / lossy as f64 } else { 0.0 }
+        if lossy > 0 {
+            orphan_sum as f64 / lossy as f64
+        } else {
+            0.0
+        }
     );
 
     // (2) One real die-off: drop k random nodes, watch the survivors.
     let dead = rng.pick(n, k);
     let lost_now = orphaned(settled, &dead);
-    let survivors: Vec<_> = harnesses
+    let mut survivors: Vec<_> = harnesses
         .into_iter()
         .enumerate()
         .filter_map(|(i, h)| (!dead.contains(&i)).then_some(h))
         .collect();
-    let live: Vec<_> = survivors.iter().collect();
-    let dead_ids: Vec<String> = dead.iter().map(|&i| settled[i].0.clone()).collect();
+    let mut dead_ids: Vec<String> =
+        dead.iter().map(|&i| settled[i].0.clone()).collect();
     let ev0 = events().lock().unwrap().len();
     let gl0 = grow_log().lock().unwrap().len();
     let start = tokio::time::Instant::now();
     let recover_s: u64 = env("SCALE_RECOVER_S", 300);
+    // Optional second wave: SCALE_KILL2_PCT of the ORIGINAL node count,
+    // SCALE_KILL2_AFTER_S seconds after the first (default 30).
+    let kill2_pct: u32 = env("SCALE_KILL2_PCT", 0);
+    let kill2_after: u64 = env("SCALE_KILL2_AFTER_S", 30);
+    let k2 = (n * kill2_pct as usize).div_ceil(100);
+    let mut wave2_at: Option<tokio::time::Instant> = None;
+    let mut wave2_line = String::new();
     let mut back_at: Option<f64> = None;
+    let mut back2_at: Option<f64> = None;
     let mut worst_zero = 0usize;
     let mut last_report = start;
     loop {
+        if k2 > 0
+            && wave2_at.is_none()
+            && start.elapsed() >= Duration::from_secs(kill2_after)
+        {
+            // The second wave, on the layout the first wave's repair has
+            // reached by now: the loss chance over 10,000 random draws of
+            // k2 survivors, then one real kill of k2 survivors.
+            let live: Vec<_> = survivors.iter().collect();
+            let view = agents(&live).await;
+            let cov = coverage(&view);
+            let below = cov.iter().filter(|&&c| c < target).count();
+            let m = survivors.len();
+            let (mut lossy, mut orphan_sum) = (0usize, 0usize);
+            for _ in 0..draws {
+                let o = orphaned(&view, &rng.pick(m, k2));
+                if o > 0 {
+                    lossy += 1;
+                    orphan_sum += o;
+                }
+            }
+            let dead2 = rng.pick(m, k2);
+            let lost2 = orphaned(&view, &dead2);
+            dead_ids.extend(dead2.iter().map(|&i| view[i].0.clone()));
+            survivors = survivors
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, h)| (!dead2.contains(&i)).then_some(h))
+                .collect();
+            wave2_line = format!(
+                "wave 2 at {kill2_after}s: below R {below} before it; killing {k2} of {m}                  survivors leaves a sector with no holder in {:.1}% of {draws} draws                  (mean {:.1} when it does); real kill: no holder {lost2}",
+                100.0 * lossy as f64 / draws as f64,
+                if lossy > 0 {
+                    orphan_sum as f64 / lossy as f64
+                } else {
+                    0.0
+                }
+            );
+            println!("DIEOFF {rule} N={n} R={target}: {wave2_line}");
+            wave2_at = Some(tokio::time::Instant::now());
+        }
+        let live: Vec<_> = survivors.iter().collect();
         let view = agents(&live).await;
         let cov = coverage(&view);
         let zero = cov.iter().filter(|&&c| c == 0).count();
         let below = cov.iter().filter(|&&c| c < target).count();
         worst_zero = worst_zero.max(zero);
-        if below == 0 && back_at.is_none() {
-            back_at = Some(start.elapsed().as_secs_f64());
+        if below == 0 {
+            match wave2_at {
+                None if back_at.is_none() => {
+                    back_at = Some(start.elapsed().as_secs_f64())
+                }
+                Some(w) if back2_at.is_none() => {
+                    back2_at = Some(w.elapsed().as_secs_f64())
+                }
+                _ => {}
+            }
         }
         if last_report.elapsed() >= Duration::from_secs(30) {
             println!(
@@ -549,17 +671,38 @@ async fn dieoff(
             }
             last_report = tokio::time::Instant::now();
         }
-        if back_at.is_some() || start.elapsed() >= Duration::from_secs(recover_s) {
+        let wave2_pending = k2 > 0 && wave2_at.is_none();
+        let healed = if k2 > 0 {
+            back2_at.is_some()
+        } else {
+            back_at.is_some()
+        };
+        if (!wave2_pending && healed)
+            || start.elapsed() >= Duration::from_secs(recover_s)
+        {
             let (top, med, max) = concentration(&view);
             println!(
-                "DIEOFF {rule} N={n} R={target}: real kill of {k}: sectors with no \
-                 holder at the kill {lost_now}, worst afterwards {worst_zero}; \
-                 back at R everywhere: {}; copies {}, below R {below}, top10% {:.0}%, \
-                 median {med}, busiest {max}",
-                back_at.map_or(format!("no, after {recover_s}s"), |t| format!("{t:.0}s")),
+                "DIEOFF {rule} N={n} R={target}: real kill of {k}: sectors with no                  holder at the kill {lost_now}, worst afterwards {worst_zero};                  back at R everywhere: {}; copies {}, below R {below}, top10% {:.0}%,                  median {med}, busiest {max}",
+                back_at.map_or(
+                    if wave2_at.is_some() {
+                        "not before wave 2".to_string()
+                    } else {
+                        format!("no, after {recover_s}s")
+                    },
+                    |t| format!("{t:.0}s")
+                ),
                 cov.iter().sum::<u32>(),
                 100.0 * top
             );
+            if k2 > 0 {
+                println!(
+                    "DIEOFF2 {rule} N={n} R={target}: {wave2_line}; back at R after wave 2: {}",
+                    back2_at.map_or(
+                        format!("no, by {recover_s}s after wave 1"),
+                        |t| format!("{t:.0}s")
+                    )
+                );
+            }
             break;
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -603,19 +746,26 @@ fn true_min(view: &[AgentView], skip: &str, range: (u32, u32)) -> u32 {
 /// found the range truly short (below R without the grower) at the time
 /// and 5 s later.
 fn report_grows(rule: &str, r: u32, g: &[GrowCheck]) {
-    for (label, ant) in [("declared short", false), ("short only after announced vacates", true)] {
+    for (label, ant) in [
+        ("declared short", false),
+        ("short only after announced vacates", true),
+    ] {
         let c: Vec<_> = g.iter().filter(|x| x.anticipatory == ant).collect();
         if c.is_empty() {
             println!("GROWS {rule}: {label}: 0");
             continue;
         }
         let n = c.len() as f64;
-        let mean = |f: &dyn Fn(&GrowCheck) -> u32| c.iter().map(|x| f(x) as f64).sum::<f64>() / n;
+        let mean = |f: &dyn Fn(&GrowCheck) -> u32| {
+            c.iter().map(|x| f(x) as f64).sum::<f64>() / n
+        };
         println!(
             "GROWS {rule}: {label}: {} grows; truly short then {}, 5 s later {}              (of {} checked); mean copies seen {:.1}, after vacates {:.1},              vacates {:.1}, true then {:.1}",
             c.len(),
             c.iter().filter(|x| x.true_now < r).count(),
-            c.iter().filter(|x| x.true_later.is_some_and(|t| t < r)).count(),
+            c.iter()
+                .filter(|x| x.true_later.is_some_and(|t| t < r))
+                .count(),
             c.iter().filter(|x| x.true_later.is_some()).count(),
             mean(&|x| x.seen),
             mean(&|x| x.after_vacates),
@@ -626,8 +776,14 @@ fn report_grows(rule: &str, r: u32, g: &[GrowCheck]) {
     for x in g.iter().take(12) {
         println!(
             "GROWS {rule}: t={:.0}s range {:?} ({} sectors) seen {} after vacates {}              ({} vacates) true then {} later {:?}",
-            x.at, x.range, x.range.1 - x.range.0, x.seen, x.after_vacates,
-            x.vacates, x.true_now, x.true_later
+            x.at,
+            x.range,
+            x.range.1 - x.range.0,
+            x.seen,
+            x.after_vacates,
+            x.vacates,
+            x.true_now,
+            x.true_later
         );
     }
 }
@@ -637,7 +793,9 @@ fn report_grows(rule: &str, r: u32, g: &[GrowCheck]) {
 /// counts, over all nodes, how many ever grew after shrinking.
 fn report_tracks(rule: &str, track: &[Vec<(f64, u32)>]) {
     // A grow is a widening from a non-empty arc (joining, 0 -> full, is not).
-    let regrew = |t: &Vec<(f64, u32)>| t.windows(2).any(|w| w[0].1 > 0 && w[1].1 > w[0].1);
+    let regrew = |t: &Vec<(f64, u32)>| {
+        t.windows(2).any(|w| w[0].1 > 0 && w[1].1 > w[0].1)
+    };
     let full = NUM_SECTORS;
     let never_left = track
         .iter()
@@ -648,11 +806,13 @@ fn report_tracks(rule: &str, track: &[Vec<(f64, u32)>]) {
         track.iter().filter(|t| regrew(t)).count()
     );
     for (i, t) in track.iter().enumerate() {
-        if t.last().map_or(false, |x| x.1 >= full / 2) {
+        if t.last().is_some_and(|x| x.1 >= full / 2) {
             println!(
                 "TRACK {rule}: node {i} ends at {}; history {:?}",
                 t.last().unwrap().1,
-                t.iter().map(|(s, w)| format!("{s:.0}s:{w}")).collect::<Vec<_>>()
+                t.iter()
+                    .map(|(s, w)| format!("{s:.0}s:{w}"))
+                    .collect::<Vec<_>>()
             );
         }
     }
@@ -661,15 +821,21 @@ fn report_tracks(rule: &str, track: &[Vec<(f64, u32)>]) {
 /// One node's lag estimate in seconds, as controller.rs `lag_estimate`
 /// computes it: the 90th percentile of time since the last completed
 /// gossip round with each peer, clamped to the test's 0.25-2 s.
-async fn node_lag(node: &kitsune2_gossip::harness::K2GossipFunctionalTestHarness) -> f64 {
+async fn node_lag(
+    node: &kitsune2_gossip::harness::K2GossipFunctionalTestHarness,
+) -> f64 {
     let now = kitsune2_api::Timestamp::now();
     let mut st = Vec::new();
     for peer in node.space.peer_store().get_all().await.unwrap() {
         if peer.is_tombstone {
             continue;
         }
-        let Some(url) = peer.url.clone() else { continue };
-        if let Ok(Some(ts)) = node.peer_meta_store.last_gossip_timestamp(url).await {
+        let Some(url) = peer.url.clone() else {
+            continue;
+        };
+        if let Ok(Some(ts)) =
+            node.peer_meta_store.last_gossip_timestamp(url).await
+        {
             st.push((now.as_micros() - ts.as_micros()) as f64 / 1e6);
         }
     }
@@ -709,7 +875,11 @@ fn spearman(x: &[f64], y: &[f64]) -> f64 {
         sxx += (a - mx) * (a - mx);
         syy += (b - my) * (b - my);
     }
-    if sxx == 0.0 || syy == 0.0 { 0.0 } else { sxy / (sxx * syy).sqrt() }
+    if sxx == 0.0 || syy == 0.0 {
+        0.0
+    } else {
+        sxy / (sxx * syy).sqrt()
+    }
 }
 
 /// Does final arc size follow the agent id? Shrink races are broken by
@@ -725,18 +895,24 @@ async fn id_effect(
     let mut v = Vec::new();
     for node in nodes {
         for agent in node.space.local_agent_store().get_all().await.unwrap() {
-            let w = sectors(agent.get_cur_storage_arc()).map_or(0, |(s, e)| e - s);
+            let w =
+                sectors(agent.get_cur_storage_arc()).map_or(0, |(s, e)| e - s);
             v.push((agent.agent().clone(), agent.agent().loc(), w));
         }
     }
     let w: Vec<f64> = v.iter().map(|x| x.2 as f64).collect();
-    let (lo, hi) = lag.iter().fold((f64::MAX, 0.0f64), |(a, b), &x| (a.min(x), b.max(x)));
-    let mut by: Vec<(f64, u32)> = lag.iter().copied().zip(v.iter().map(|x| x.2)).collect();
+    let (lo, hi) = lag
+        .iter()
+        .fold((f64::MAX, 0.0f64), |(a, b), &x| (a.min(x), b.max(x)));
+    let mut by: Vec<(f64, u32)> =
+        lag.iter().copied().zip(v.iter().map(|x| x.2)).collect();
     by.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
     println!(
         "LAG {rule}: final sectors vs the node's mean lag estimate rho {:+.2}          (lag {lo:.2}-{hi:.2} s); (lag s, sectors) slowest last: {:?}",
         spearman(lag, &w),
-        by.iter().map(|(l, s)| (format!("{l:.2}"), *s)).collect::<Vec<_>>()
+        by.iter()
+            .map(|(l, s)| (format!("{l:.2}"), *s))
+            .collect::<Vec<_>>()
     );
     v.sort_by(|a, b| a.0.cmp(&b.0));
     let order: Vec<f64> = (0..v.len()).map(|i| i as f64).collect();

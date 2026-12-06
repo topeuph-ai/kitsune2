@@ -2,7 +2,7 @@
 //! used in tests.
 
 use kitsune2_api::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 use tokio::sync::Semaphore;
 
@@ -110,6 +110,12 @@ impl MemTransport {
             net_stats.clone(),
         ));
 
+        MEM_HANDLERS
+            .get_or_init(Default::default)
+            .lock()
+            .expect("poison")
+            .insert(this_url.clone(), Arc::downgrade(&handler));
+
         let out: DynTxImp = Arc::new(Self {
             this_url,
             task_list,
@@ -119,6 +125,27 @@ impl MemTransport {
         });
 
         out
+    }
+}
+
+impl MemTransport {
+    /// A node back from being offline reaches each peer over a new
+    /// connection, so the first thing the peer receives from it is a
+    /// preflight, as on a real transport. (The mem transport otherwise
+    /// keeps its connections from before the absence and never sends
+    /// another.)
+    async fn rehandshake(&self, peer: &Url) {
+        let Ok(preflight) = self.handler.peer_connect(peer.clone()).await
+        else {
+            return;
+        };
+        let target = MEM_HANDLERS
+            .get()
+            .and_then(|m| m.lock().expect("poison").get(peer).cloned())
+            .and_then(|w| w.upgrade());
+        if let Some(target) = target {
+            let _ = target.recv_data(self.this_url.clone(), preflight).await;
+        }
     }
 }
 
@@ -146,6 +173,25 @@ impl TxImp for MemTransport {
 
     fn send(&self, peer: Url, data: bytes::Bytes) -> BoxFut<'_, K2Result<()>> {
         Box::pin(async move {
+            // Test-only offline switch (`set_mem_transport_offline`).
+            match (offline_kind(&self.this_url), offline_kind(&peer)) {
+                // An asleep node sends nothing, so it marks no one.
+                (Some(OfflineKind::Asleep), _) => {
+                    return Err(K2Error::other("offline (asleep)"));
+                }
+                (Some(OfflineKind::NetworkLost), _) | (_, Some(_)) => {
+                    let _ = self
+                        .handler
+                        .set_unresponsive(peer, Timestamp::now())
+                        .await;
+                    return Err(K2Error::other("offline"));
+                }
+                (None, None) => {
+                    if take_rehandshake(&self.this_url, &peer) {
+                        self.rehandshake(&peer).await;
+                    }
+                }
+            }
             let (result_sender, result_receiver) =
                 tokio::sync::oneshot::channel();
             let result = match self.cmd_send.send(Cmd::Send(
@@ -653,6 +699,67 @@ impl TransportInstances {
 
         Some(ready_send)
     }
+}
+
+/// How a node is offline, for [`set_mem_transport_offline`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OfflineKind {
+    /// App closed or device asleep: the node sends nothing at all.
+    Asleep,
+    /// The node runs but cannot reach anyone: its sends fail, and it
+    /// marks the peers it tried as unresponsive, as a real transport does.
+    NetworkLost,
+}
+
+static MEM_OFFLINE: OnceLock<Mutex<HashMap<Url, OfflineKind>>> =
+    OnceLock::new();
+
+/// Test-only: take a mem-transport node offline (`Some`) or back online
+/// (`None`). While offline, every send to or from it fails; senders to it
+/// mark it unresponsive. Process-wide, keyed by the node's URL.
+pub fn set_mem_transport_offline(url: &Url, kind: Option<OfflineKind>) {
+    let mut map = MEM_OFFLINE
+        .get_or_init(Default::default)
+        .lock()
+        .expect("poison");
+    match kind {
+        Some(k) => {
+            map.insert(url.clone(), k);
+        }
+        None => {
+            if map.remove(url).is_some() {
+                REHANDSHAKE
+                    .get_or_init(Default::default)
+                    .lock()
+                    .expect("poison")
+                    .insert(url.clone(), HashSet::new());
+            }
+        }
+    }
+}
+
+/// Every mem transport's handler, by URL, for [`MemTransport::rehandshake`].
+static MEM_HANDLERS: OnceLock<Mutex<HashMap<Url, std::sync::Weak<TxImpHnd>>>> =
+    OnceLock::new();
+
+/// Nodes back from being offline, with the peers they have already
+/// re-handshaken with since.
+static REHANDSHAKE: OnceLock<Mutex<HashMap<Url, HashSet<Url>>>> =
+    OnceLock::new();
+
+/// Whether `this` must send `peer` a fresh preflight first (true once per
+/// peer after each return).
+fn take_rehandshake(this: &Url, peer: &Url) -> bool {
+    let Some(m) = REHANDSHAKE.get() else {
+        return false;
+    };
+    let mut m = m.lock().expect("poison");
+    m.get_mut(this)
+        .is_some_and(|done| done.insert(peer.clone()))
+}
+
+fn offline_kind(url: &Url) -> Option<OfflineKind> {
+    MEM_OFFLINE.get()?.lock().expect("poison").get(url).copied()
 }
 
 /// This is our static global instance of the [`TransportInstances`] struct.

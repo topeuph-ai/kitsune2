@@ -118,7 +118,24 @@ pub fn spawn_initiate_task(
                 Ok(Some(url)) => {
                     tracing::debug!("Selected target for gossip: {}", url);
 
-                    match gossip.initiate_gossip(url.clone()).await {
+                    let started = gossip.initiate_gossip(url.clone()).await;
+                    // Diagnosis (sharding_scale's copy-freeze report): the
+                    // partners a node still growing its arc picks.
+                    #[cfg(feature = "sharding")]
+                    if let Some(a) = local_agents
+                        .iter()
+                        .find(|a| a.get_cur_storage_arc() != a.get_tgt_storage_arc())
+                    {
+                        tracing::debug!(
+                            target: "kitsune2_gossip::sharding::sync",
+                            agent = ?a.agent(),
+                            peer = %url,
+                            started = ?started.as_ref().map_err(|e| e.to_string()),
+                            "sharding: sync initiate"
+                        );
+                    }
+
+                    match started {
                         Ok(true) => {
                             tracing::info!("Initiated gossip with {}", url);
                         }
@@ -143,6 +160,17 @@ pub fn spawn_initiate_task(
                 }
                 Ok(None) => {
                     // Nobody to gossip with, expect `select_next_target` to have logged a reason
+                    #[cfg(feature = "sharding")]
+                    if let Some(a) = local_agents
+                        .iter()
+                        .find(|a| a.get_cur_storage_arc() != a.get_tgt_storage_arc())
+                    {
+                        tracing::debug!(
+                            target: "kitsune2_gossip::sharding::sync",
+                            agent = ?a.agent(),
+                            "sharding: sync initiate found no target"
+                        );
+                    }
                 }
                 Err(e) => {
                     tracing::error!("Error selecting target: {:?}", e);

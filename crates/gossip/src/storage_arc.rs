@@ -47,7 +47,8 @@ pub(crate) fn update_storage_arcs(
     // The difference between the common arc set used to construct the DhtSnapshot and the
     // mismatched sectors is the set of sectors that we can use to update our storage arc.
     let synced_arcs = common_arc_set
-        .without_sector_indices(mismatched_sectors)
+        .clone()
+        .without_sector_indices(mismatched_sectors.clone())
         .as_arcs();
 
     for local_agent in local_agents {
@@ -71,6 +72,44 @@ pub(crate) fn update_storage_arcs(
         let new_arcs = ArcSet::new(synced_arc_set)?
             .intersection(&target_set)
             .as_arcs();
+
+        // Diagnosis (sharding_scale's copy-freeze report): the sectors we
+        // still need, which of them this round showed as mismatched, and
+        // which the common arc set did not include at all.
+        #[cfg(feature = "sharding")]
+        {
+            let tgt_arcs = ArcSet::new(vec![target_storage_arc])?;
+            let have = ArcSet::new(vec![current_storage_arc])?;
+            let need: Vec<u32> = (0..(u32::MAX / kitsune2_dht::SECTOR_SIZE
+                + 1))
+                .filter(|s| {
+                    tgt_arcs.includes_sector_index(*s)
+                        && !have.includes_sector_index(*s)
+                })
+                .collect();
+            let mut mismatched: Vec<u32> = need
+                .iter()
+                .copied()
+                .filter(|s| mismatched_sectors.contains(s))
+                .collect();
+            mismatched.sort_unstable();
+            let outside_common = need
+                .iter()
+                .filter(|s| !common_arc_set.includes_sector_index(**s))
+                .count();
+            tracing::debug!(
+                target: "kitsune2_gossip::sharding::sync",
+                agent = ?local_agent.agent(),
+                cur = ?current_storage_arc,
+                tgt = ?target_storage_arc,
+                need = need.len(),
+                mismatched = mismatched.len(),
+                first_mismatched = ?mismatched.iter().take(6).collect::<Vec<_>>(),
+                outside_common,
+                minimal = matches!(snapshot, DhtSnapshot::Minimal { .. }),
+                "sharding: sync arc update attempt"
+            );
+        }
 
         #[cfg(feature = "sharding")]
         if current_storage_arc == DhtArc::Empty {
