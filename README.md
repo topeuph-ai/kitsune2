@@ -6,11 +6,11 @@
 >
 > | | V6+V4 | V7+V4 |
 > |---|---|---|
-> | **Strengths** | Safer in a sudden die-off; less time below target under churn | Under half the storage, a fifth of the data transfer (in simulation); copies about half as much under churn |
-> | **Weaknesses** | Its safety comes from storing far more than the target; copies more | Needs one spare copy set on purpose (R one above the minimum); more time below target under churn |
+> | **Strengths** | Safer in a sudden die-off; about a fifth of the time below target under churn | Under half the storage, a fifth of the data transfer (in simulation); copies about half as much under churn |
+> | **Weaknesses** | Its safety comes from storing far more than the target; copies twice as much under churn | Needs one spare copy set on purpose (R one above the minimum); about 5x the time below target under churn; slower to shrink back after churn |
 > | **How to run it** | default, plus `expanding_repair` | `coordinated_growth` plus `expanding_repair` |
 >
-> Figures, caveats and what is still open: [polite-shrink README](https://github.com/ValiChord/polite-shrink#the-two-leading-candidates-v6v4-and-v7v4).
+> Churn figures are averages of 5 runs on this code (50 nodes, R = 5). Figures, caveats and what is still open: [polite-shrink README](https://github.com/ValiChord/polite-shrink#the-two-leading-candidates-v6v4-and-v7v4).
 
 p2p / dht communication framework
 
