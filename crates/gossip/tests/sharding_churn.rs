@@ -27,6 +27,9 @@
 //! (default 90) seconds to recover. During that tail the test reports,
 //! each minute and at the end, which nodes could still shrink and what
 //! the controller saw when it did not ("shrink view").
+//! It also counts every unresponsive mark online nodes hold on peers
+//! that are online again ("MARKS"): both ways or not, on a peer sharing
+//! data or not, set before or after the peer's last return.
 //!
 //! The network counts as settled before churn starts only when every
 //! sector is at R, the layout has been stable for 15 s, and total storage
@@ -44,7 +47,7 @@
 mod common;
 
 use common::*;
-use kitsune2_api::{AgentInfoSigned, DhtArc, Url};
+use kitsune2_api::{AgentInfoSigned, DhtArc, Timestamp, Url};
 use kitsune2_core::factories::{OfflineKind, set_mem_transport_offline};
 use kitsune2_gossip::harness::{
     K2GossipFunctionalTestFactory, set_sharding_paused,
@@ -112,6 +115,8 @@ struct Slot {
     agent: kitsune2_api::AgentId,
     /// None: online. Some(None): gone for good. Some(Some(t)): back at t.
     away: Option<Option<tokio::time::Instant>>,
+    /// When it last came back, if it has been away.
+    returned: Option<Timestamp>,
 }
 
 fn width(r: Option<(u32, u32)>) -> u32 {
@@ -225,6 +230,7 @@ async fn churn() {
             url: i.url.clone().unwrap(),
             agent: i.agent.clone(),
             away: None,
+            returned: None,
         })
         .collect();
     let go = |s: &mut Slot, back: Option<tokio::time::Instant>| {
@@ -238,6 +244,7 @@ async fn churn() {
         set_mem_transport_offline(&s.url, None);
         set_sharding_paused(s.agent.clone(), false);
         s.away = None;
+        s.returned = Some(Timestamp::now());
     };
 
     let start = tokio::time::Instant::now();
@@ -475,6 +482,74 @@ async fn churn() {
                 tally(&evs, Some(id))
             );
         }
+    }
+    // Stale marks: every online node's unresponsive marks on peers that
+    // are online now. A mark set before the peer's last return should have
+    // been lifted by contact; one set after it is a fresh failure.
+    {
+        let view = agents(&all).await;
+        let mut m: Vec<Vec<Option<Timestamp>>> = vec![vec![None; n]; n];
+        for i in 0..n {
+            if slots[i].away.is_some() {
+                continue;
+            }
+            for j in 0..n {
+                if j != i {
+                    m[i][j] = harnesses[i]
+                        .space
+                        .peer_meta_store()
+                        .get_unresponsive(slots[j].url.clone())
+                        .await
+                        .ok()
+                        .flatten();
+                }
+            }
+        }
+        let overlaps =
+            |a: Option<(u32, u32)>, b: Option<(u32, u32)>| match (a, b) {
+                (Some((s1, e1)), Some((s2, e2))) => s1 < e2 && s2 < e1,
+                _ => false,
+            };
+        let (mut total, mut mutual, mut overlap, mut before, mut after) =
+            (0, 0, 0, 0, 0);
+        let (mut never_away, mut on_gone, mut markers, mut max_per) =
+            (0, 0, 0, 0);
+        for i in 0..n {
+            if slots[i].away.is_some() {
+                continue;
+            }
+            let mut mine = 0;
+            for j in 0..n {
+                let Some(when) = m[i][j] else { continue };
+                if matches!(slots[j].away, Some(None)) {
+                    on_gone += 1;
+                    continue;
+                }
+                if slots[j].away.is_some() {
+                    continue;
+                }
+                total += 1;
+                mine += 1;
+                if m[j][i].is_some() {
+                    mutual += 1;
+                }
+                if overlaps(view[i].2, view[j].2) {
+                    overlap += 1;
+                }
+                match slots[j].returned {
+                    None => never_away += 1,
+                    Some(r) if when < r => before += 1,
+                    Some(_) => after += 1,
+                }
+            }
+            if mine > 0 {
+                markers += 1;
+                max_per = max_per.max(mine);
+            }
+        }
+        println!(
+            "  MARKS on online peers {total} (held by {markers} nodes, at most {max_per} each):              mutual {mutual}, arcs overlap {overlap}, set before the peer's last return {before},              after it {after}, peer never away {never_away}; on peers gone for good {on_gone}"
+        );
     }
     for s in slots.iter_mut() {
         if s.away.is_some() {
