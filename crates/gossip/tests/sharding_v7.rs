@@ -372,16 +372,24 @@ async fn pinned_node_keeps_everything_while_others_shard() {
     let mut last = Vec::new();
     let mut since = tokio::time::Instant::now();
     let mut armed = false;
+    // An agent's declared arc starts empty and fills as it syncs, so the
+    // pinned agent may not be full yet when the others are. Check that it
+    // never drops once it has been full; the end check below catches one
+    // that never fills.
+    let mut pinned_full = false;
     let settled = loop {
         let now = view(&nodes).await;
         if let Some((_, _, range)) = now.iter().find(|(a, ..)| *a == pinned_id)
-            && armed
         {
-            assert_eq!(
-                Some((0, NUM_SECTORS)),
-                *range,
-                "the pinned agent shrank"
-            );
+            if pinned_full {
+                assert_eq!(
+                    Some((0, NUM_SECTORS)),
+                    *range,
+                    "the pinned agent shrank"
+                );
+            } else if *range == Some((0, NUM_SECTORS)) {
+                pinned_full = true;
+            }
         }
         let cov = coverage(&now);
         let min = *cov.iter().min().unwrap();
@@ -399,6 +407,12 @@ async fn pinned_node_keeps_everything_while_others_shard() {
         assert!(tokio::time::Instant::now() < deadline, "never settled");
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
+    assert!(
+        settled
+            .iter()
+            .any(|(a, _, r)| *a == pinned_id && *r == Some((0, NUM_SECTORS))),
+        "the pinned agent does not hold the full arc at the end"
+    );
     let stuck: Vec<String> = could_shrink(&settled, TARGET)
         .into_iter()
         .filter(|id| *id != pinned_id)
