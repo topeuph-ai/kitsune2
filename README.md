@@ -6,8 +6,8 @@
 >
 > | | V6+V4 | V7+V4 |
 > |---|---|---|
-> | **Strengths** | Safer in a sudden die-off; about a seventh of the time below target under churn | Under half the storage, a fifth of the data transfer (in simulation); copies about 40% as much under churn |
-> | **Weaknesses** | Its safety comes from storing far more than the target; copies about 2.5× as much under churn | Needs one spare copy set on purpose (R one above the minimum); about 7× the time below target under churn; once (before the recheck fix) slower to shrink back after churn |
+> | **Strengths** | Safer in a sudden die-off; about a seventh of the time below target under churn | Under a fifth of the data transfer in simulation; copies about 40% as much under churn; storage spread more evenly |
+> | **Weaknesses** | Its safety comes from storing more than the target (7–8 copies at R = 5 in simulation), piled up on a few nodes; copies about 2.5× as much under churn | Needs one spare copy set on purpose (R one above the minimum), which brings its storage to about V6+V4's; about 7× the time below target under churn; once (before the recheck fix) slower to shrink back after churn |
 > | **How to run it** | default, plus `expanding_repair` | `coordinated_growth` plus `expanding_repair` |
 >
 > **Also on this branch, outside sharding:** `recheck_marked_interval_ms` (gossip config, default 30 s). Without it, nodes that lose their network and come back can end up all marking each other unresponsive, and gossip stops until the marks expire (up to 20 minutes). With it, each node retries one marked peer per interval, and any message from a peer clears its mark. In the lost-network churn test, storage at the end went from 9.2k to 3.0k sectors (V6+V4) and from 6.9k to 3.1k (V7+V4), against a normal 2.9k. In normal (asleep) churn it changes little.
