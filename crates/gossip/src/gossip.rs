@@ -149,6 +149,15 @@ pub(crate) struct K2Gossip {
     /// manages local agents' target storage arcs.
     #[cfg(feature = "sharding")]
     pub(crate) _sharding: Arc<OnceLock<Arc<crate::sharding::K2Sharding>>>,
+    /// Our target arc set when we last asked each peer for new ops.
+    ///
+    /// The new-ops bookmark is per peer, not per sector. If our arc set has
+    /// gained sectors since we last asked, the bookmark would skip recent ops
+    /// the peer stored in those sectors before it, and the DHT diff cannot
+    /// see ops that recent either. So we ask again from where a new peer
+    /// would start.
+    pub(crate) bookmark_arcs:
+        Arc<std::sync::Mutex<HashMap<Url, kitsune2_dht::ArcSet>>>,
 }
 
 impl K2Gossip {
@@ -193,6 +202,7 @@ impl K2Gossip {
             _dht_update_task: Default::default(),
             #[cfg(feature = "sharding")]
             _sharding: Default::default(),
+            bookmark_arcs: Default::default(),
         };
 
         let gossip = Arc::new(gossip);

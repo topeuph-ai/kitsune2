@@ -121,6 +121,7 @@ impl RespondTestHarness {
                 _dht_update_task: Default::default(),
                 #[cfg(feature = "sharding")]
                 _sharding: Default::default(),
+                bookmark_arcs: Default::default(),
             },
             rx,
             _transport: transport,

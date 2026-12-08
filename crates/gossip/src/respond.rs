@@ -291,6 +291,15 @@ impl K2Gossip {
             .new_ops_bookmark(from_peer.clone())
             .await?;
 
+        // Remember the arc set this bookmark now covers, so a later
+        // widening can be detected in get_request_new_since.
+        if let Ok((_, our_arc_set)) = self.local_agent_state().await {
+            self.bookmark_arcs
+                .lock()
+                .expect("poison")
+                .insert(from_peer.clone(), our_arc_set);
+        }
+
         if previous_bookmark
             .map(|previous_bookmark| previous_bookmark <= updated_bookmark)
             .unwrap_or(true)
@@ -346,18 +355,36 @@ impl K2Gossip {
         &self,
         target_peer_url: Url,
     ) -> K2Result<Timestamp> {
-        Ok(self
+        // If we don't have a bookmark for this peer then default to roughly where the DHT
+        // rings end. The DHT always leaves on UNIT_TIME of recent time, and may leave up
+        // to one more UNIT_TIME where it can't build rings without using some of the
+        // reserved recent time. So go back by 2 * UNIT_TIME to be safe. Everything else
+        // will have to sync through a DHT diff.
+        let fresh_start = (Timestamp::now() - 2 * UNIT_TIME)
+            .unwrap_or_else(|_| Timestamp::now());
+        let bookmark = self
             .peer_meta_store
             .new_ops_bookmark(target_peer_url.clone())
-            .await?
-            .unwrap_or_else(|| {
-                // If we don't have a bookmark for this peer then default to roughly where the DHT
-                // rings end. The DHT always leaves on UNIT_TIME of recent time, and may leave up
-                // to one more UNIT_TIME where it can't build rings without using some of the
-                // reserved recent time. So go back by 2 * UNIT_TIME to be safe. Everything else
-                // will have to sync through a DHT diff.
-                (Timestamp::now() - 2 * UNIT_TIME)
-                    .unwrap_or_else(|_| Timestamp::now())
-            }))
+            .await?;
+
+        // If our arc set has gained sectors since we last asked this peer,
+        // the bookmark would skip recent ops in the new sectors, so go back
+        // to where a new peer would start.
+        let (_, our_arc_set) = self.local_agent_state().await?;
+        let widened = self
+            .bookmark_arcs
+            .lock()
+            .expect("poison")
+            .get(&target_peer_url)
+            .is_some_and(|before| {
+                our_arc_set.intersection(before).covered_sector_count()
+                    < our_arc_set.covered_sector_count()
+            });
+
+        Ok(match bookmark {
+            Some(b) if widened && b > fresh_start => fresh_start,
+            Some(b) => b,
+            None => fresh_start,
+        })
     }
 }
