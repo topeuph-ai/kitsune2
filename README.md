@@ -10,6 +10,8 @@
 > | **Weaknesses** | Its safety comes from storing far more than the target; copies twice as much under churn | Needs one spare copy set on purpose (R one above the minimum); about 5x the time below target under churn; sometimes slower to shrink back after churn |
 > | **How to run it** | default, plus `expanding_repair` | `coordinated_growth` plus `expanding_repair` |
 >
+> **Also on this branch, outside sharding:** `recheck_marked_interval_ms` (gossip config, default 30 s). Without it, nodes that lose their network and come back can end up all marking each other unresponsive, and gossip stops until the marks expire (up to 20 minutes). With it, each node retries one marked peer per interval, and any message from a peer clears its mark. In the lost-network churn test, storage at the end went from 9.2k to 3.0k sectors (V6+V4) and from 6.9k to 3.1k (V7+V4), against a normal 2.9k.
+>
 > Churn figures are averages of 5 runs on this code (50 nodes, R = 5). Figures, caveats and what is still open: [polite-shrink README](https://github.com/ValiChord/polite-shrink#the-two-leading-candidates-v6v4-and-v7v4).
 
 p2p / dht communication framework
