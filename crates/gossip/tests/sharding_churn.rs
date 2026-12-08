@@ -274,6 +274,17 @@ async fn churn() {
         .collect();
     let mut next_second = start;
     let mut next_report = start + Duration::from_secs(60);
+    let mut data_next = tokio::time::Instant::now();
+    let publish = env("CHURN_PUBLISH", 1u32) == 1;
+    let mut data_pub = tokio::time::Instant::now();
+    // Its own generator, so the churn schedule per seed is unchanged.
+    let mut pub_rng = Rng(seed ^ 0x005e_ed0f_da7a);
+    let mut published = 0u32;
+    let (mut data_hidden_ss, mut data_true_below_ss, mut data_claimed_below_ss) =
+        (0f64, 0f64, 0f64);
+    let (mut data_worst, mut data_worst_pairs, mut data_worst_nodes) =
+        (0usize, 0usize, 0usize);
+    let mut data_last = DataCheck::default();
     let dt = 0.5;
 
     while start.elapsed() < Duration::from_secs(churn_s) {
@@ -363,6 +374,39 @@ async fn churn() {
         let lost = coverage(&keep_view).iter().filter(|&&c| c == 0).count();
         worst_lost = worst_lost.max(lost);
 
+        // New data, as apps publish it (CHURN_PUBLISH=0 turns it off).
+        if publish && data_pub.elapsed() >= Duration::from_secs(2) {
+            data_pub = tokio::time::Instant::now();
+            let on: Vec<usize> = (0..slots.len())
+                .filter(|&i| slots[i].away.is_none())
+                .collect();
+            if !on.is_empty() {
+                let i = on[(pub_rng.next() as usize) % on.len()];
+                if publish_new_op(all[i]).await {
+                    published += 1;
+                }
+            }
+        }
+
+        if data_next.elapsed() >= Duration::from_secs(5) {
+            let dt5 = data_next.elapsed().as_secs_f64();
+            data_next = tokio::time::Instant::now();
+            let online: Vec<bool> =
+                slots.iter().map(|s| s.away.is_none()).collect();
+            let keep: Vec<bool> = slots
+                .iter()
+                .map(|s| !matches!(s.away, Some(None)))
+                .collect();
+            let dc = data_check(&all, &online, &keep, target).await;
+            data_hidden_ss += dc.hidden as f64 * dt5;
+            data_true_below_ss += dc.true_below as f64 * dt5;
+            data_claimed_below_ss += dc.claimed_below as f64 * dt5;
+            data_worst = data_worst.max(dc.hidden);
+            data_worst_pairs = data_worst_pairs.max(dc.false_pairs);
+            data_worst_nodes = data_worst_nodes.max(dc.false_nodes);
+            data_last = dc;
+        }
+
         if now >= next_report {
             next_report += Duration::from_secs(60);
             println!(
@@ -406,6 +450,24 @@ async fn churn() {
         let cov = coverage(&online_view);
         below_end = cov.iter().filter(|&&c| c < target).count();
         stored_end = online_view.iter().map(|(_, _, r)| width(*r)).sum();
+        if data_next.elapsed() >= Duration::from_secs(5) {
+            let dt5 = data_next.elapsed().as_secs_f64();
+            data_next = tokio::time::Instant::now();
+            let online: Vec<bool> =
+                slots.iter().map(|s| s.away.is_none()).collect();
+            let keep: Vec<bool> = slots
+                .iter()
+                .map(|s| !matches!(s.away, Some(None)))
+                .collect();
+            let dc = data_check(&all, &online, &keep, target).await;
+            data_hidden_ss += dc.hidden as f64 * dt5;
+            data_true_below_ss += dc.true_below as f64 * dt5;
+            data_claimed_below_ss += dc.claimed_below as f64 * dt5;
+            data_worst = data_worst.max(dc.hidden);
+            data_worst_pairs = data_worst_pairs.max(dc.false_pairs);
+            data_worst_nodes = data_worst_nodes.max(dc.false_nodes);
+            data_last = dc;
+        }
         if below_end == 0 && back_at.is_none() {
             back_at = Some(tail.elapsed().as_secs_f64());
         }
@@ -566,6 +628,13 @@ async fn churn() {
         }
     }
 
+    println!(
+        "DATA {label}: sectors counted at R but truly below it: worst {data_worst} at once,          {data_hidden_ss:.0} sector-s; truly below R {data_true_below_ss:.0} sector-s          against {data_claimed_below_ss:.0} counted (checked every 5 s); claims without the          data: worst {data_worst_pairs} (node, sector) pairs on {data_worst_nodes} nodes;          at the end: truly below R {}, hidden {}, false pairs {} on {} nodes;          new ops published during churn {published}",
+        data_last.true_below,
+        data_last.hidden,
+        data_last.false_pairs,
+        data_last.false_nodes
+    );
     let secs = churn_s as f64;
     let departures = short + medium + permanent;
     println!(

@@ -577,6 +577,21 @@ async fn dieoff(
         }
     );
 
+    // New data first, as apps would publish it: one op at each node, in
+    // its own arc, then time to spread to the other holders before the
+    // kill (SCALE_PUBLISH=0 turns it off).
+    if env("SCALE_PUBLISH", 1u32) == 1 {
+        let mut published = 0;
+        for h in &harnesses {
+            published += publish_new_op(h).await as u32;
+        }
+        tokio::time::sleep(DATA_GRACE + Duration::from_secs(5)).await;
+        println!(
+            "DATA {rule} N={n} R={target}: published {published} new ops, waited {}s before the kill",
+            DATA_GRACE.as_secs() + 5
+        );
+    }
+
     // (2) One real die-off: drop k random nodes, watch the survivors.
     let dead = rng.pick(n, k);
     let lost_now = orphaned(settled, &dead);
@@ -602,6 +617,10 @@ async fn dieoff(
     let mut back2_at: Option<f64> = None;
     let mut worst_zero = 0usize;
     let mut last_report = start;
+    let (mut data_hidden_ss, mut data_true_below_ss, mut data_claimed_below_ss) =
+        (0f64, 0f64, 0f64);
+    let (mut data_worst, mut data_worst_pairs, mut data_worst_nodes) =
+        (0usize, 0usize, 0usize);
     loop {
         if k2 > 0
             && wave2_at.is_none()
@@ -649,6 +668,15 @@ async fn dieoff(
         let zero = cov.iter().filter(|&&c| c == 0).count();
         let below = cov.iter().filter(|&&c| c < target).count();
         worst_zero = worst_zero.max(zero);
+        // Claimed copies against copies that hold the data.
+        let flags = vec![true; live.len()];
+        let dc = data_check(&live, &flags, &flags, target).await;
+        data_hidden_ss += dc.hidden as f64 * 0.5;
+        data_true_below_ss += dc.true_below as f64 * 0.5;
+        data_claimed_below_ss += dc.claimed_below as f64 * 0.5;
+        data_worst = data_worst.max(dc.hidden);
+        data_worst_pairs = data_worst_pairs.max(dc.false_pairs);
+        data_worst_nodes = data_worst_nodes.max(dc.false_nodes);
         if below == 0 {
             match wave2_at {
                 None if back_at.is_none() => {
@@ -680,6 +708,52 @@ async fn dieoff(
         if (!wave2_pending && healed)
             || start.elapsed() >= Duration::from_secs(recover_s)
         {
+            // The check above, then SCALE_FOLLOW_S (default 30) s more:
+            // does real holding catch up with what is claimed?
+            let follow_s: u64 = env("SCALE_FOLLOW_S", 30);
+            let flags = vec![true; live.len()];
+            let at_end = data_check(&live, &flags, &flags, target).await;
+            let follow = tokio::time::Instant::now();
+            let mut true_back: Option<f64> =
+                (at_end.true_below == 0).then_some(0.0);
+            let mut follow_report = follow;
+            while true_back.is_none()
+                && follow.elapsed() < Duration::from_secs(follow_s)
+            {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let dc = data_check(&live, &flags, &flags, target).await;
+                if dc.true_below == 0 {
+                    true_back = Some(follow.elapsed().as_secs_f64());
+                } else if follow_report.elapsed() >= Duration::from_secs(30) {
+                    println!(
+                        "FOLLOW {rule} +{:.0}s: truly below R {}, hidden {}, false pairs {} on {} nodes",
+                        follow.elapsed().as_secs_f64(),
+                        dc.true_below,
+                        dc.hidden,
+                        dc.false_pairs,
+                        dc.false_nodes
+                    );
+                    follow_report = tokio::time::Instant::now();
+                }
+            }
+            println!(
+                "DATA {rule} N={n} R={target}: after the kill, sectors counted at R but truly below it: worst {data_worst} at once, {data_hidden_ss:.0} sector-s;                  truly below R {data_true_below_ss:.0} sector-s against {data_claimed_below_ss:.0} counted;                  claims without the data: worst {data_worst_pairs} (node, sector) pairs on {data_worst_nodes} nodes;                  when counted healed: truly below R {}, hidden {}, false pairs {} on {} nodes; truly at R {}",
+                at_end.true_below,
+                at_end.hidden,
+                at_end.false_pairs,
+                at_end.false_nodes,
+                true_back.map_or(
+                    format!("not within {follow_s} s more"),
+                    |t| {
+                        format!(
+                            "{t:.1}s later ({:.0}s after the kill)",
+                            start.elapsed().as_secs_f64()
+                                - follow.elapsed().as_secs_f64()
+                                + t
+                        )
+                    }
+                )
+            );
             let (top, med, max) = concentration(&view);
             println!(
                 "DIEOFF {rule} N={n} R={target}: real kill of {k}: sectors with no                  holder at the kill {lost_now}, worst afterwards {worst_zero};                  back at R everywhere: {}; copies {}, below R {below}, top10% {:.0}%,                  median {med}, busiest {max}",
