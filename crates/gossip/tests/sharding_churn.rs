@@ -40,6 +40,10 @@
 //! as a real reconnect would, so clear-on-contact can lift the peer's
 //! unresponsive mark. CHURN_CLEAR=0 turns clear-on-contact off.
 //!
+//! Each node also retries one peer it has marked every CHURN_RECHECK_MS
+//! (default 2000; 0 = off, as in runs before 2026-12-07), and any gossip
+//! message from a peer lifts its mark (`recheck_marked_interval_ms`).
+//!
 //! Rule as in sharding_scale: CHURN_RULE default|v7, CHURN_TARGET (5),
 //! CHURN_REPAIR=1 for V4, CHURN_NODES (50), CHURN_SEED.
 #![cfg(feature = "sharding")]
@@ -135,6 +139,9 @@ async fn churn() {
     // Lift a peer's unresponsive mark when it reconnects (kitsune2_api
     // clear-on-contact; the mem transport re-handshakes on return).
     let clear = env("CHURN_CLEAR", 1u8) == 1;
+    // Recheck one marked peer this often (0 = off). Scaled like the
+    // gossip intervals here: 2 s against kitsune2's default of 30 s.
+    let recheck_ms: u32 = env("CHURN_RECHECK_MS", 2_000);
     kitsune2_api::set_clear_on_contact(clear);
     let kind = if mode == "netloss" {
         OfflineKind::NetworkLost
@@ -158,9 +165,10 @@ async fn churn() {
     };
     let mut rng = Rng(seed);
     let label = format!(
-        "{rule}{}{} R={target} N={n} {mode} seed={seed}",
+        "{rule}{}{}{} R={target} N={n} {mode} seed={seed}",
         if repair { "+V4" } else { "" },
-        if clear { "" } else { " no-clear" }
+        if clear { "" } else { " no-clear" },
+        if recheck_ms > 0 { "" } else { " no-recheck" }
     );
 
     let factory = K2GossipFunctionalTestFactory::create(
@@ -171,6 +179,7 @@ async fn churn() {
             min_initiate_interval_ms: 250,
             initial_initiate_interval_ms: 100,
             initiate_jitter_ms: 100,
+            recheck_marked_interval_ms: recheck_ms,
             ..Default::default()
         }),
     )

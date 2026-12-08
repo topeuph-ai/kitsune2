@@ -233,6 +233,11 @@ impl K2PeerMetaStore {
         self.inner.set_unresponsive(peer, expiry, when).await
     }
 
+    /// Lift a peer url's unresponsive mark, if it has one.
+    pub async fn clear_unresponsive(&self, peer: Url) -> K2Result<()> {
+        self.inner.clear_unresponsive(peer).await
+    }
+
     /// Check if a peer is marked unresponsive in the store.
     pub async fn get_unresponsive(
         &self,

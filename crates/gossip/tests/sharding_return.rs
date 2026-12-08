@@ -103,6 +103,9 @@ async fn blink(clear: bool, forgive: bool, critical: bool) -> Outcome {
             min_initiate_interval_ms: 250,
             initial_initiate_interval_ms: 100,
             initiate_jitter_ms: 100,
+            // These tests compare clear-on-contact and forgive_returned
+            // alone, so the recheck of marked peers is off.
+            recheck_marked_interval_ms: 0,
             ..Default::default()
         }),
     )

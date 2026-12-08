@@ -387,6 +387,16 @@ impl K2Gossip {
 
         let this = self.clone();
         tokio::task::spawn(async move {
+            // The peer just reached us, so it is not unresponsive: lift
+            // any mark we hold on it (see `recheck_marked_interval_ms`).
+            if this.config.recheck_marked_interval().is_some()
+                && let Err(e) = this
+                    .peer_meta_store
+                    .clear_unresponsive(from_peer.clone())
+                    .await
+            {
+                tracing::warn!("Could not clear unresponsive mark: {:?}", e);
+            }
             match this.respond_to_msg(from_peer.clone(), msg).await {
                 Ok(_) => {}
                 Err(e @ K2GossipError::PeerBehaviorError { .. }) => {

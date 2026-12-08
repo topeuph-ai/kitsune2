@@ -135,6 +135,30 @@ pub struct K2GossipConfig {
     /// Default: 10
     #[cfg_attr(feature = "schema", schemars(default))]
     pub max_concurrent_accepted_rounds: u32,
+
+    /// How often, in milliseconds, to try gossiping with one peer that is
+    /// marked unresponsive.
+    ///
+    /// A peer is marked unresponsive when a send to it fails, and is then
+    /// left out of gossip until the mark expires with the peer's agent info
+    /// (up to 20 minutes). If two peers have marked each other, neither
+    /// contacts the other and both marks run to expiry, even when both are
+    /// reachable again; a node that lost its network marks every peer it
+    /// tried, so a whole network can fall silent this way. With this set,
+    /// the initiate loop tries one marked peer each interval, least
+    /// recently tried first. Any gossip message from a peer lifts its mark,
+    /// so one round that gets through clears the mark on both sides.
+    ///
+    /// A value of `0` disables the recheck and the clearing.
+    ///
+    /// Default: 30,000 (30s)
+    #[cfg_attr(feature = "schema", schemars(default))]
+    #[serde(default = "default_recheck_marked_interval_ms")]
+    pub recheck_marked_interval_ms: u32,
+}
+
+fn default_recheck_marked_interval_ms() -> u32 {
+    30_000
 }
 
 impl Default for K2GossipConfig {
@@ -150,6 +174,7 @@ impl Default for K2GossipConfig {
             initiate_burst_window_count: 5,
             round_timeout_ms: 15_000,
             max_concurrent_accepted_rounds: 10,
+            recheck_marked_interval_ms: default_recheck_marked_interval_ms(),
         }
     }
 }
@@ -165,6 +190,17 @@ impl K2GossipConfig {
     /// The interval between initiating gossip rounds.
     pub(crate) fn initiate_interval(&self) -> std::time::Duration {
         std::time::Duration::from_millis(self.initiate_interval_ms as u64)
+    }
+
+    /// The interval between rechecks of marked peers, if enabled.
+    pub(crate) fn recheck_marked_interval(
+        &self,
+    ) -> Option<std::time::Duration> {
+        (self.recheck_marked_interval_ms > 0).then(|| {
+            std::time::Duration::from_millis(
+                self.recheck_marked_interval_ms as u64,
+            )
+        })
     }
 
     /// The timeout for a gossip round.

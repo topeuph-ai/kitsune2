@@ -3,7 +3,7 @@ use crate::gossip::K2Gossip;
 use crate::peer_meta_store::K2PeerMetaStore;
 use kitsune2_api::*;
 use kitsune2_api::{AgentId, K2Result, Timestamp, Url};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 use tokio::sync::mpsc::error::TrySendError;
@@ -29,8 +29,15 @@ pub fn spawn_initiate_task(
 
     let initial_initiate_interval = config.initial_initiate_interval();
     let initiate_interval = config.initiate_interval();
+    let recheck_interval = config.recheck_marked_interval();
     let here_force_initiate = force_initiate.clone();
     let abort_handle = tokio::task::spawn(async move {
+        // Recheck of marked peers: when the next one is due, and when each
+        // marked peer was last tried.
+        let mut next_recheck = recheck_interval
+            .map(|d| tokio::time::Instant::now() + compute_delay(d));
+        let mut last_rechecked: HashMap<Url, tokio::time::Instant> =
+            HashMap::new();
         loop {
             let Some(gossip) = gossip.upgrade() else {
                 tracing::info!("Gossip instance dropped, stopping initiate task");
@@ -108,13 +115,42 @@ pub fn spawn_initiate_task(
                 continue;
             }
 
-            match select_next_target(
-                gossip.peer_store.clone(),
-                &local_agents,
-                gossip.peer_meta_store.clone(),
-            )
-            .await
+            let mut recheck = None;
+            if let (Some(d), Some(due)) = (recheck_interval, next_recheck)
+                && tokio::time::Instant::now() >= due
             {
+                next_recheck =
+                    Some(tokio::time::Instant::now() + compute_delay(d));
+                match select_marked_target(
+                    gossip.peer_store.clone(),
+                    &local_agents,
+                    gossip.peer_meta_store.clone(),
+                    &mut last_rechecked,
+                )
+                .await
+                {
+                    Ok(url) => recheck = url,
+                    Err(e) => {
+                        tracing::warn!("Error selecting marked peer: {:?}", e)
+                    }
+                }
+            }
+
+            let selected = match recheck {
+                Some(url) => {
+                    tracing::debug!("Rechecking marked peer: {}", url);
+                    Ok(Some(url))
+                }
+                None => {
+                    select_next_target(
+                        gossip.peer_store.clone(),
+                        &local_agents,
+                        gossip.peer_meta_store.clone(),
+                    )
+                    .await
+                }
+            };
+            match selected {
                 Ok(Some(url)) => {
                     tracing::debug!("Selected target for gossip: {}", url);
 
@@ -263,6 +299,63 @@ async fn select_next_target(
         }
         Some(target) => Ok(Some(target)),
     }
+}
+
+/// Pick one peer marked unresponsive to try gossiping with: one whose arc
+/// overlaps a local agent's target arc if there is any, otherwise any, and
+/// among those the one tried least recently (never tried first).
+async fn select_marked_target(
+    peer_store: DynPeerStore,
+    local_agents: &[DynLocalAgent],
+    peer_meta_store: Arc<K2PeerMetaStore>,
+    last_rechecked: &mut HashMap<Url, tokio::time::Instant>,
+) -> K2Result<Option<Url>> {
+    let now = Timestamp::now();
+    let local_agent_ids = local_agents
+        .iter()
+        .map(|a| a.agent().clone())
+        .collect::<HashSet<_>>();
+    let local_arcs = local_agents
+        .iter()
+        .map(|a| a.get_tgt_storage_arc())
+        .collect::<HashSet<_>>();
+
+    let mut marked = Vec::new();
+    for agent in peer_store.get_all().await? {
+        if agent.is_tombstone
+            || agent.expires_at < now
+            || local_agent_ids.contains(&agent.agent)
+        {
+            continue;
+        }
+        let Some(url) = agent.url.clone() else {
+            continue;
+        };
+        if peer_meta_store
+            .get_unresponsive(url.clone())
+            .await?
+            .is_none()
+        {
+            continue;
+        }
+        let overlaps =
+            local_arcs.iter().any(|a| a.overlaps(&agent.storage_arc));
+        marked.push((overlaps, url));
+    }
+
+    // Forget peers that are no longer marked.
+    last_rechecked.retain(|u, _| marked.iter().any(|(_, m)| m == u));
+
+    let prefer_overlapping = marked.iter().any(|(o, _)| *o);
+    let pick = marked
+        .into_iter()
+        .filter(|(o, _)| *o || !prefer_overlapping)
+        .map(|(_, u)| u)
+        .min_by_key(|u| last_rechecked.get(u).copied());
+    if let Some(u) = &pick {
+        last_rechecked.insert(u.clone(), tokio::time::Instant::now());
+    }
+    Ok(pick)
 }
 
 fn remove_local_agents(
@@ -844,5 +937,66 @@ mod tests {
         // Must return no agent since the only non-local agent in the
         // peer store is marked unresponsive
         assert_eq!(None, url);
+    }
+
+    #[tokio::test]
+    async fn recheck_picks_marked_peers_least_recently_tried_first() {
+        let harness = Harness::create().await;
+        harness.new_local_agent(DhtArc::FULL).await;
+
+        let mut urls = Vec::new();
+        for i in 1..=3 {
+            let agent = harness
+                .new_remote_agent(
+                    Some(Url::from_str(format!("ws://test:80/{i}")).unwrap()),
+                    Some(DhtArc::FULL),
+                    Some(DhtArc::FULL),
+                )
+                .await
+                .1;
+            urls.push((agent.url.clone().unwrap(), agent.expires_at));
+        }
+        let local = harness.local_agent_store.get_all().await.unwrap();
+        let mut tried = HashMap::new();
+
+        // Nobody marked: nothing to recheck.
+        let pick = select_marked_target(
+            harness.peer_store.clone(),
+            &local,
+            harness.peer_meta_store.clone(),
+            &mut tried,
+        )
+        .await
+        .unwrap();
+        assert_eq!(None, pick);
+
+        // Two marked: each is picked once before either is picked again,
+        // and the unmarked one never.
+        for (url, expires_at) in &urls[..2] {
+            harness
+                .peer_meta_store
+                .set_unresponsive(url.clone(), *expires_at, Timestamp::now())
+                .await
+                .unwrap();
+        }
+        let mut picks = Vec::new();
+        for _ in 0..4 {
+            picks.push(
+                select_marked_target(
+                    harness.peer_store.clone(),
+                    &local,
+                    harness.peer_meta_store.clone(),
+                    &mut tried,
+                )
+                .await
+                .unwrap()
+                .unwrap(),
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert_ne!(picks[0], picks[1]);
+        assert_eq!(picks[0], picks[2]);
+        assert_eq!(picks[1], picks[3]);
+        assert!(!picks.contains(&urls[2].0));
     }
 }
