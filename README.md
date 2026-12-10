@@ -16,7 +16,7 @@
 >
 > **Second fix outside sharding:** the new-ops bookmark is per peer, not per sector, so a node that widened its arc was never sent recent ops its partner had stored in the new sectors before the bookmark (an upstream to-do in `respond.rs`), and it claimed those sectors anyway. Now a node that has widened since its last exchange with a peer asks again from 30 minutes back. In the die-off test (50 nodes, R = 5, 40% killed), sectors counted at R but truly below it when the count said healed went from 6 of 8 V6+V4 runs and 1 of 10 V7+V4 runs to 0 of 10. Test: `widened_arc_misses_recent_data` in [`sharding_false_sync.rs`](crates/gossip/tests/sharding_false_sync.rs).
 >
-> Churn figures are averages of 5 runs on this code with the recheck on, before the bookmark fix (50 nodes, R = 5); two seeds rerun with it give the same picture. Figures, caveats and what is still open: [polite-shrink README](https://github.com/ValiChord/polite-shrink#the-two-leading-candidates-v6v4-and-v7v4).
+> Churn figures are averages of 5 runs on this code with the recheck on, before the bookmark fix (50 nodes, R = 5); two seeds rerun with it give the same picture. Figures, caveats and what is still open: [polite-shrink README](https://github.com/ValiChord/polite-shrink#the-three-candidates-v6v4-v7v4-and-v6rv4).
 
 p2p / dht communication framework
 
