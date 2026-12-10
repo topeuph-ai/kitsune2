@@ -84,6 +84,7 @@ async fn run(alongside: bool) -> Run {
         announce_alongside: alongside,
         coordinated_growth: coordinated_growth(),
         critical_repair: true,
+        real_only_growth: real_only_growth(),
         expanding_repair: false,
         repair_stagger: 2.0,
         pinned: false,

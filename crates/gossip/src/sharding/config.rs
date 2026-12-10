@@ -232,6 +232,25 @@ pub struct K2ShardingConfig {
     #[cfg_attr(feature = "schema", schemars(default))]
     pub critical_repair: bool,
 
+    /// Grow only for copies that are really missing (real-only growth).
+    ///
+    /// Without it, an agent judging whether to grow counts every other
+    /// agent's announced vacate as already gone, so it grows before the
+    /// hole opens. In calm periods that precaution caused almost every
+    /// grow, and the extra copies pile up on the busiest agents
+    /// (polite-shrink `results/handover.md`). With it, announced vacates
+    /// are ignored when growing, repairing or re-checking a grow; an agent
+    /// grows once a vacate has happened or a holder has gone. Shrinking is
+    /// unchanged: the leaver's re-check still counts every announced vacate
+    /// as gone, so this cannot let two agents drop the same copies at once.
+    /// The cost is a rush of growers after a sudden loss, unless
+    /// `coordinated_growth` is also on (polite-shrink
+    /// `results/three_rules.md`).
+    ///
+    /// Default: false (under test)
+    #[cfg_attr(feature = "schema", schemars(default))]
+    pub real_only_growth: bool,
+
     /// Expanding-ring repair (V4 in the polite-shrink simulator).
     ///
     /// Growth only ever looks one doubling up (the sibling half), so a
@@ -311,6 +330,7 @@ impl Default for K2ShardingConfig {
             announce_alongside: true,
             coordinated_growth: false,
             critical_repair: true,
+            real_only_growth: false,
             expanding_repair: false,
             repair_stagger: 2.0,
             pinned: false,
@@ -351,6 +371,7 @@ mod tests {
         assert!(c.announce_alongside);
         assert!(!c.coordinated_growth);
         assert!(c.critical_repair);
+        assert!(!c.real_only_growth);
         assert!(!c.expanding_repair);
         assert!(!c.pinned);
         assert!(c.probe_sibling_holders);

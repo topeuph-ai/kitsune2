@@ -493,7 +493,12 @@ impl K2Sharding {
             // repaired at once; the announcement stays up while it syncs.
             if cfg.critical_repair
                 && is_critical(
-                    &grow_view(&grow_cov, live_intents, agent.agent()),
+                    &grow_view(
+                        &grow_cov,
+                        live_intents,
+                        agent.agent(),
+                        cfg.real_only_growth,
+                    ),
                     pending.vacate,
                 )
             {
@@ -577,7 +582,7 @@ impl K2Sharding {
         if ctl.declared_level < MAX_LEVEL {
             let mut eff = grow_cov.clone();
             for (id, intent) in live_intents {
-                if id != agent.agent() {
+                if id != agent.agent() && !cfg.real_only_growth {
                     subtract_sectors(
                         &mut eff,
                         intent.vacate.0,
@@ -628,7 +633,12 @@ impl K2Sharding {
         // Expanding-ring repair (V4): a short sector further out than the
         // sibling half, in nobody's reach one doubling up.
         if cfg.expanding_repair && !grow_cond && ctl.pending.is_none() {
-            let eff = grow_view(&grow_cov, live_intents, agent.agent());
+            let eff = grow_view(
+                &grow_cov,
+                live_intents,
+                agent.agent(),
+                cfg.real_only_growth,
+            );
             match repair_hole(
                 &eff,
                 ctl.home,
@@ -759,7 +769,15 @@ impl K2Sharding {
             return self.start_grow(agent, ctl);
         }
         if cfg.critical_repair
-            && is_critical(&grow_view(cov, live_intents, agent.agent()), range)
+            && is_critical(
+                &grow_view(
+                    cov,
+                    live_intents,
+                    agent.agent(),
+                    cfg.real_only_growth,
+                ),
+                range,
+            )
         {
             tracing::debug!(
                 agent = ?agent.agent(),
@@ -854,6 +872,7 @@ impl K2Sharding {
             agent.agent(),
             range,
             self.config.target_redundancy,
+            self.config.real_only_growth,
         ) {
             Recheck::Proceed => {
                 tracing::debug!(
@@ -886,7 +905,12 @@ impl K2Sharding {
                 ctl.grow_acc = Duration::ZERO;
                 // For diagnosis: what we saw, and which announced growers
                 // overlapping the range made us stand down.
-                let eff = grow_view(cov, live_intents, agent.agent());
+                let eff = grow_view(
+                    cov,
+                    live_intents,
+                    agent.agent(),
+                    self.config.real_only_growth,
+                );
                 let others: Vec<_> = live_grows
                     .iter()
                     .filter(|(id, i)| {
@@ -1612,8 +1636,9 @@ fn grow_recheck(
     own_id: &AgentId,
     range: (u32, u32),
     target_redundancy: u32,
+    real_only: bool,
 ) -> Recheck {
-    let mut eff = grow_view(cov, live_intents, own_id);
+    let mut eff = grow_view(cov, live_intents, own_id, real_only);
     for (id, intent) in live_grows {
         if id < own_id && overlaps(intent.vacate, range) {
             add_sectors(&mut eff, intent.vacate.0, intent.vacate.1);
@@ -1636,13 +1661,18 @@ fn probe_due(
 }
 
 /// The coverage a grower judges a range by: what it sees, with every
-/// other agent's announced vacate counted as already gone.
+/// other agent's announced vacate counted as already gone, unless
+/// `real_only` (then what it sees: copies not yet dropped still count).
 fn grow_view(
     cov: &[u32],
     live_intents: &[(AgentId, ShrinkIntent)],
     own_id: &AgentId,
+    real_only: bool,
 ) -> Vec<u32> {
     let mut eff = cov.to_vec();
+    if real_only {
+        return eff;
+    }
     for (id, intent) in live_intents {
         if id != own_id {
             subtract_sectors(&mut eff, intent.vacate.0, intent.vacate.1);
@@ -2199,6 +2229,34 @@ mod tests {
         assert!(!room_alongside(&thin, &one, &me, (0, 8), r));
     }
 
+    /// Real-only growth ignores announced vacates: copies not yet dropped
+    /// still count. Our own announcement is ignored either way.
+    #[test]
+    fn real_only_growth_ignores_announced_vacates() {
+        let r = 3;
+        let me = agent(b"mmm");
+        let full = vec![r; NUM_SECTORS as usize];
+        let vac = vec![
+            (agent(b"aaa"), intent((0, 8))),
+            (me.clone(), intent((8, 16))),
+        ];
+        let pre = grow_view(&full, &vac, &me, false);
+        assert_eq!(min_over(&pre, 0, 8), r - 1);
+        assert_eq!(min_over(&pre, 8, 16), r);
+        let real = grow_view(&full, &vac, &me, true);
+        assert_eq!(real, full);
+        // So a grow re-check stands down where the precautionary one
+        // would proceed.
+        assert_eq!(
+            grow_recheck(&full, &vac, &[], &me, (0, 8), r, false),
+            Recheck::Proceed
+        );
+        assert_eq!(
+            grow_recheck(&full, &vac, &[], &me, (0, 8), r, true),
+            Recheck::StandDown
+        );
+    }
+
     /// The grow re-check counts lower-id growers only, and never waits.
     #[test]
     fn grow_recheck_counts_lower_growers_only() {
@@ -2206,7 +2264,7 @@ mod tests {
         let me = agent(b"mmm");
         let short = vec![r - 1; NUM_SECTORS as usize];
         let check = |cov: &[u32], vac: &[(AgentId, ShrinkIntent)], grows| {
-            grow_recheck(cov, vac, grows, &me, (0, 8), r)
+            grow_recheck(cov, vac, grows, &me, (0, 8), r, false)
         };
         assert_eq!(check(&short, &[], &[]), Recheck::Proceed);
         // One copy short and a lower id growing too: stand down.

@@ -74,6 +74,7 @@ fn v6(target: u32) -> K2ShardingConfig {
         announce_alongside: true,
         coordinated_growth: coordinated_growth(),
         critical_repair: true,
+        real_only_growth: real_only_growth(),
         expanding_repair: false,
         repair_stagger: 2.0,
         pinned: false,

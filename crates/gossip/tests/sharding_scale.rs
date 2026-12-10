@@ -63,6 +63,7 @@ fn config(target: u32, v7: bool) -> K2ShardingConfig {
         announce_alongside: true,
         coordinated_growth: v7,
         critical_repair: true,
+        real_only_growth: real_only_growth(),
         expanding_repair: std::env::var("SCALE_REPAIR").is_ok_and(|v| v == "1"),
         repair_stagger: 2.0,
         pinned: false,

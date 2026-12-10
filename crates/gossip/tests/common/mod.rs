@@ -39,6 +39,13 @@ pub fn coordinated_growth() -> bool {
     std::env::var("SHARDING_COORDINATED_GROWTH").is_ok_and(|v| v == "1")
 }
 
+/// Whether the functional tests run with real-only growth (announced
+/// vacates not counted as gone when growing): off unless
+/// `SHARDING_REAL_ONLY=1`, so the whole suite can be run both ways.
+pub fn real_only_growth() -> bool {
+    std::env::var("SHARDING_REAL_ONLY").is_ok_and(|v| v == "1")
+}
+
 pub const GROW_ANNOUNCED: &str = "sharding: announcing grow intent";
 pub const GROW_EXECUTED: &str = "sharding: executed coordinated grow";
 pub const GROW_STOOD_DOWN: &str =

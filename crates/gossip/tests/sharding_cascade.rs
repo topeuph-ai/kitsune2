@@ -137,6 +137,11 @@ async fn cascade_run_ordered(
         announce_alongside: alongside,
         coordinated_growth: coordinated_growth(),
         critical_repair: true,
+        // Real-only growth is offered only with patient lowest (V6): the
+        // V3 controls here rely on precautionary re-growth, and without
+        // the V6 re-check real-only growth lets V3 lose the last copy
+        // (forced_cascade_masked_by_fast_regrow, run 2026-12-10).
+        real_only_growth: real_only_growth() && patient_lowest,
         expanding_repair: false,
         repair_stagger: 2.0,
         pinned: false,
