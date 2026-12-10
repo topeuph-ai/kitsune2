@@ -232,7 +232,8 @@ pub struct K2ShardingConfig {
     #[cfg_attr(feature = "schema", schemars(default))]
     pub critical_repair: bool,
 
-    /// Grow only for copies that are really missing (real-only growth).
+    /// Grow only for copies that are really missing (real-only growth;
+    /// with `expanding_repair`, the V6r+V4 candidate).
     ///
     /// Without it, an agent judging whether to grow counts every other
     /// agent's announced vacate as already gone, so it grows before the
