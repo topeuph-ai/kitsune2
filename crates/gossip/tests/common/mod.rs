@@ -216,6 +216,11 @@ pub async fn seed_ops(node: &K2GossipFunctionalTestHarness) {
     let mut op_store = node.op_store.write().await;
     for _ in 0..16 {
         let op = MemoryOp::new(Timestamp::now(), random_bytes(512));
+        ledger().lock().unwrap().push((
+            op.compute_op_id(),
+            op.created_at,
+            None,
+        ));
         op_store.op_list.insert(
             op.compute_op_id(),
             MemoryOpRecord {
@@ -244,6 +249,11 @@ pub struct DataCheck {
     pub false_pairs: usize,
     /// Online nodes with at least one such pair.
     pub false_nodes: usize,
+    /// Ops the test wrote (older than [`DATA_GRACE`]) that no node in
+    /// `keep` holds any more: gone for good.
+    pub lost_ops: usize,
+    /// Sectors holding at least one such op.
+    pub lost_sectors: usize,
 }
 
 /// Check every node in `online` against the data held by the nodes in
@@ -282,6 +292,40 @@ pub async fn data_check(
     }
     let mut by_sector: Vec<HashSet<kitsune2_api::OpId>> =
         vec![HashSet::new(); NUM_SECTORS as usize];
+    // The test's own record of what was written, so data that has left
+    // every node still counts against the sectors it belonged to.
+    let recorded: Vec<kitsune2_api::OpId> = ledger()
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, t, _)| *t < cutoff)
+        .map(|(op, _, _)| op.clone())
+        .collect();
+    {
+        let now = Timestamp::now();
+        let mut hist = hold_history().lock().unwrap();
+        for (op, _, _) in ledger().lock().unwrap().iter() {
+            let n = held.iter().filter(|h| h.contains(op)).count();
+            let e = hist.entry(op.clone()).or_insert((0, None, None));
+            e.0 = e.0.max(n);
+            if n > 0 {
+                e.1 = Some(now);
+            }
+            if n >= 2 && e.2.is_none() {
+                e.2 = Some(now);
+            }
+        }
+    }
+    let mut lost_secs = HashSet::new();
+    let mut lost_ops = 0usize;
+    for op in &recorded {
+        let sec = (op.loc() / SECTOR_SIZE) as usize;
+        by_sector[sec].insert(op.clone());
+        if !held.iter().zip(keep).any(|(h, &k)| k && h.contains(op)) {
+            lost_ops += 1;
+            lost_secs.insert(sec);
+        }
+    }
     for (i, h) in old.iter().enumerate() {
         if keep[i] {
             for op in h {
@@ -291,7 +335,11 @@ pub async fn data_check(
     }
     let mut claimed = vec![0u32; NUM_SECTORS as usize];
     let mut truly = vec![0u32; NUM_SECTORS as usize];
-    let mut out = DataCheck::default();
+    let mut out = DataCheck {
+        lost_ops,
+        lost_sectors: lost_secs.len(),
+        ..Default::default()
+    };
     for (i, r) in ranges.iter().enumerate() {
         let (true, Some((s, e))) = (online[i], r) else {
             continue;
@@ -322,6 +370,85 @@ pub async fn data_check(
     out
 }
 
+/// Every op the test itself wrote (start-up data and published data),
+/// with its creation time. [`data_check`] measures against this record,
+/// not against what nodes still hold, so data gone from every node is
+/// counted as lost instead of silently dropping out of the check.
+pub type Ledger = Mutex<Vec<(kitsune2_api::OpId, Timestamp, Option<String>)>>;
+
+/// For each recorded op: (most nodes seen holding it at once, last time
+/// any node held it, first time two or more held it). Updated by every
+/// [`data_check`].
+pub type HoldHistory = Mutex<
+    std::collections::HashMap<
+        kitsune2_api::OpId,
+        (usize, Option<Timestamp>, Option<Timestamp>),
+    >,
+>;
+
+pub fn hold_history() -> &'static HoldHistory {
+    static H: OnceLock<HoldHistory> = OnceLock::new();
+    H.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+/// One lost op, for the diagnostic: who wrote it, when, and how far it
+/// spread before it was gone.
+#[derive(Debug, Clone)]
+pub struct LostOp {
+    pub op: kitsune2_api::OpId,
+    pub author: Option<String>,
+    pub created: Timestamp,
+    pub max_holders: usize,
+    pub last_held: Option<Timestamp>,
+    pub first_two: Option<Timestamp>,
+}
+
+/// Recorded ops older than [`DATA_GRACE`] held by no node in `keep`.
+pub async fn lost_detail(
+    nodes: &[&K2GossipFunctionalTestHarness],
+    keep: &[bool],
+) -> Vec<LostOp> {
+    use std::collections::HashSet;
+    let cutoff = (Timestamp::now() - DATA_GRACE).expect("cutoff");
+    let mut held: Vec<HashSet<kitsune2_api::OpId>> = Vec::new();
+    for node in nodes {
+        held.push(node.op_store.read().await.op_list.keys().cloned().collect());
+    }
+    let hist = hold_history().lock().unwrap();
+    ledger()
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(op, t, _)| {
+            *t < cutoff
+                && !held.iter().zip(keep).any(|(h, &k)| k && h.contains(op))
+        })
+        .map(|(op, t, a)| {
+            let (max_holders, last_held, first_two) =
+                hist.get(op).cloned().unwrap_or((0, None, None));
+            LostOp {
+                op: op.clone(),
+                author: a.clone(),
+                created: *t,
+                max_holders,
+                last_held,
+                first_two,
+            }
+        })
+        .collect()
+}
+
+pub fn ledger() -> &'static Ledger {
+    static LEDGER: OnceLock<Ledger> = OnceLock::new();
+    LEDGER.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Start a fresh record; call at the start of each test that checks data.
+pub fn ledger_clear() {
+    ledger().lock().unwrap().clear();
+    hold_history().lock().unwrap().clear();
+}
+
 /// How old data must be before [`data_check`] expects it everywhere.
 pub const DATA_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -344,6 +471,11 @@ pub async fn publish_new_op(node: &K2GossipFunctionalTestHarness) -> bool {
         if sec < s || sec >= e {
             continue;
         }
+        let author = agents.first().map(|a| format!("{:?}", a.agent()));
+        ledger()
+            .lock()
+            .unwrap()
+            .push((id.clone(), op.created_at, author));
         node.op_store.write().await.op_list.insert(
             id.clone(),
             MemoryOpRecord {

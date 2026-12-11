@@ -53,6 +53,7 @@ mod common;
 use common::*;
 use kitsune2_api::{AgentInfoSigned, DhtArc, Timestamp, Url};
 use kitsune2_core::factories::{OfflineKind, set_mem_transport_offline};
+use kitsune2_dht::SECTOR_SIZE;
 use kitsune2_gossip::harness::{
     K2GossipFunctionalTestFactory, set_sharding_paused,
 };
@@ -122,6 +123,8 @@ struct Slot {
     away: Option<Option<tokio::time::Instant>>,
     /// When it last came back, if it has been away.
     returned: Option<Timestamp>,
+    /// When it last left.
+    left: Option<Timestamp>,
 }
 
 fn width(r: Option<(u32, u32)>) -> u32 {
@@ -132,6 +135,7 @@ fn width(r: Option<(u32, u32)>) -> u32 {
 #[ignore = "churn test, run by hand"]
 async fn churn() {
     let _serial = SERIAL.lock().await;
+    ledger_clear();
     let n: usize = env("CHURN_NODES", 50);
     let target: u32 = env("CHURN_TARGET", 5);
     let rule = std::env::var("CHURN_RULE").unwrap_or("v7".into());
@@ -241,6 +245,7 @@ async fn churn() {
             agent: i.agent.clone(),
             away: None,
             returned: None,
+            left: None,
         })
         .collect();
     let go = |s: &mut Slot, back: Option<tokio::time::Instant>| {
@@ -249,6 +254,7 @@ async fn churn() {
             set_sharding_paused(s.agent.clone(), true);
         }
         s.away = Some(back);
+        s.left = Some(Timestamp::now());
     };
     let come_back = |s: &mut Slot| {
         set_mem_transport_offline(&s.url, None);
@@ -286,6 +292,7 @@ async fn churn() {
     let (mut data_worst, mut data_worst_pairs, mut data_worst_nodes) =
         (0usize, 0usize, 0usize);
     let mut data_last = DataCheck::default();
+    let (mut lost_ops_worst, mut lost_secs_worst) = (0usize, 0usize);
     let dt = 0.5;
 
     while start.elapsed() < Duration::from_secs(churn_s) {
@@ -405,6 +412,8 @@ async fn churn() {
             data_worst = data_worst.max(dc.hidden);
             data_worst_pairs = data_worst_pairs.max(dc.false_pairs);
             data_worst_nodes = data_worst_nodes.max(dc.false_nodes);
+            lost_ops_worst = lost_ops_worst.max(dc.lost_ops);
+            lost_secs_worst = lost_secs_worst.max(dc.lost_sectors);
             data_last = dc;
         }
 
@@ -467,6 +476,8 @@ async fn churn() {
             data_worst = data_worst.max(dc.hidden);
             data_worst_pairs = data_worst_pairs.max(dc.false_pairs);
             data_worst_nodes = data_worst_nodes.max(dc.false_nodes);
+            lost_ops_worst = lost_ops_worst.max(dc.lost_ops);
+            lost_secs_worst = lost_secs_worst.max(dc.lost_sectors);
             data_last = dc;
         }
         if below_end == 0 && back_at.is_none() {
@@ -623,6 +634,62 @@ async fn churn() {
             "  MARKS on online peers {total} (held by {markers} nodes, at most {max_per} each):              mutual {mutual}, arcs overlap {overlap}, set before the peer's last return {before},              after it {after}, peer never away {never_away}; on peers gone for good {on_gone}"
         );
     }
+    // Lost-op diagnostic, before the permanently gone come back: who
+    // wrote each lost op, whether that node left for good, and how far
+    // the op spread first. Times in seconds; "after write" is from the
+    // op's creation.
+    {
+        let keep: Vec<bool> = slots
+            .iter()
+            .map(|s| !matches!(s.away, Some(None)))
+            .collect();
+        let secs = |a: Timestamp, b: Timestamp| {
+            (b.as_micros() - a.as_micros()) as f64 / 1e6
+        };
+        let now = Timestamp::now();
+        let lost = lost_detail(&all, &keep).await;
+        for l in lost.iter().take(10) {
+            let author = l.author.as_ref().and_then(|a| {
+                slots.iter().position(|s| format!("{:?}", s.agent) == *a)
+            });
+            let who = match author {
+                None => "start-up data (no single author)".to_string(),
+                Some(i) => {
+                    let s = &slots[i];
+                    let fate = match s.away {
+                        Some(None) => "left for good",
+                        Some(Some(_)) => "away, due back",
+                        None => "online",
+                    };
+                    format!(
+                        "author node {i} ({fate}; last left {})",
+                        s.left.map_or("never".to_string(), |t| format!(
+                            "{:.1}s after write",
+                            secs(l.created, t)
+                        ))
+                    )
+                }
+            };
+            println!(
+                "LOST {label}: op in sector {}: {who}; most holders at once {}; \
+                 two or more holders {}; last held {}",
+                l.op.loc() / SECTOR_SIZE,
+                l.max_holders,
+                l.first_two.map_or("never".to_string(), |t| format!(
+                    "{:.1}s after write",
+                    secs(l.created, t)
+                )),
+                l.last_held.map_or("never seen".to_string(), |t| format!(
+                    "{:.1}s after write ({:.0}s ago)",
+                    secs(l.created, t),
+                    secs(t, now)
+                ))
+            );
+        }
+        if lost.is_empty() {
+            println!("LOST {label}: none");
+        }
+    }
     for s in slots.iter_mut() {
         if s.away.is_some() {
             come_back(s);
@@ -630,11 +697,15 @@ async fn churn() {
     }
 
     println!(
-        "DATA {label}: sectors counted at R but truly below it: worst {data_worst} at once,          {data_hidden_ss:.0} sector-s; truly below R {data_true_below_ss:.0} sector-s          against {data_claimed_below_ss:.0} counted (checked every 5 s); claims without the          data: worst {data_worst_pairs} (node, sector) pairs on {data_worst_nodes} nodes;          at the end: truly below R {}, hidden {}, false pairs {} on {} nodes;          new ops published during churn {published}",
+        "DATA {label}: sectors counted at R but truly below it: worst {data_worst} at once,          {data_hidden_ss:.0} sector-s; truly below R {data_true_below_ss:.0} sector-s          against {data_claimed_below_ss:.0} counted (checked every 5 s); claims without the          data: worst {data_worst_pairs} (node, sector) pairs on {data_worst_nodes} nodes;          at the end: truly below R {}, hidden {}, false pairs {} on {} nodes;          new ops published during churn {published}; \
+         written data gone from every node still to return: worst {lost_ops_worst} ops \
+         in {lost_secs_worst} sectors, at the end {} ops in {} sectors",
         data_last.true_below,
         data_last.hidden,
         data_last.false_pairs,
-        data_last.false_nodes
+        data_last.false_nodes,
+        data_last.lost_ops,
+        data_last.lost_sectors
     );
     let secs = churn_s as f64;
     let departures = short + medium + permanent;

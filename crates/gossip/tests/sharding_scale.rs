@@ -92,6 +92,7 @@ fn concentration(agents: &[AgentView]) -> (f64, u32, u32) {
 #[ignore = "scale test, run by hand"]
 async fn scale() {
     let _serial = SERIAL.lock().await;
+    ledger_clear();
     let n: usize = env("SCALE_NODES", 50);
     let target: u32 = env("SCALE_TARGET", 3);
     let deadline_s: u64 = env("SCALE_DEADLINE_S", 900);
@@ -727,6 +728,7 @@ async fn dieoff(
     let mut last_report = start;
     let (mut data_hidden_ss, mut data_true_below_ss, mut data_claimed_below_ss) =
         (0f64, 0f64, 0f64);
+    let (mut lost_ops_worst, mut lost_secs_worst) = (0usize, 0usize);
     let (mut data_worst, mut data_worst_pairs, mut data_worst_nodes) =
         (0usize, 0usize, 0usize);
     loop {
@@ -790,6 +792,8 @@ async fn dieoff(
         data_worst = data_worst.max(dc.hidden);
         data_worst_pairs = data_worst_pairs.max(dc.false_pairs);
         data_worst_nodes = data_worst_nodes.max(dc.false_nodes);
+        lost_ops_worst = lost_ops_worst.max(dc.lost_ops);
+        lost_secs_worst = lost_secs_worst.max(dc.lost_sectors);
         if below == 0 {
             match wave2_at {
                 None if back_at.is_none() => {
@@ -881,7 +885,7 @@ async fn dieoff(
                 }
             }
             println!(
-                "DATA {rule} N={n} R={target}: after the kill, sectors counted at R but truly below it: worst {data_worst} at once, {data_hidden_ss:.0} sector-s;                  truly below R {data_true_below_ss:.0} sector-s against {data_claimed_below_ss:.0} counted;                  claims without the data: worst {data_worst_pairs} (node, sector) pairs on {data_worst_nodes} nodes;                  when counted healed: truly below R {}, hidden {}, false pairs {} on {} nodes; truly at R {}",
+                "DATA {rule} N={n} R={target}: after the kill, sectors counted at R but truly below it: worst {data_worst} at once, {data_hidden_ss:.0} sector-s;                  truly below R {data_true_below_ss:.0} sector-s against {data_claimed_below_ss:.0} counted;                  claims without the data: worst {data_worst_pairs} (node, sector) pairs on {data_worst_nodes} nodes;                  when counted healed: truly below R {}, hidden {}, false pairs {} on {} nodes; truly at R {};                  written data gone from every survivor: worst {lost_ops_worst} ops in {lost_secs_worst} sectors, at the end {} ops in {} sectors",
                 at_end.true_below,
                 at_end.hidden,
                 at_end.false_pairs,
@@ -896,7 +900,9 @@ async fn dieoff(
                                 + t
                         )
                     }
-                )
+                ),
+                at_end.lost_ops,
+                at_end.lost_sectors
             );
             let (top, med, max) = concentration(&view);
             println!(
