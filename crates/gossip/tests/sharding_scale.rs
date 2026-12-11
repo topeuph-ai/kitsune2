@@ -29,6 +29,7 @@ mod common;
 
 use common::*;
 use kitsune2_api::{AgentInfoSigned, DhtArc};
+use kitsune2_dht::SECTOR_SIZE;
 use kitsune2_gossip::harness::K2GossipFunctionalTestFactory;
 use kitsune2_gossip::{K2GossipConfig, K2ShardingConfig};
 use kitsune2_test_utils::space::TEST_SPACE_ID;
@@ -540,6 +541,99 @@ fn orphaned(view: &[AgentView], dead: &[usize]) -> usize {
     cov.iter().filter(|&&c| c == 0).count()
 }
 
+/// Ops held by any node just before the kill, by sector: (start-up data,
+/// data published after the network settled).
+type DiskRef = (Vec<Vec<kitsune2_api::OpId>>, Vec<Vec<kitsune2_api::OpId>>);
+
+async fn disk_reference(
+    nodes: &[kitsune2_gossip::harness::K2GossipFunctionalTestHarness],
+    t_pub: kitsune2_api::Timestamp,
+) -> DiskRef {
+    use std::collections::HashSet;
+    let mut old = vec![HashSet::new(); NUM_SECTORS as usize];
+    let mut new = vec![HashSet::new(); NUM_SECTORS as usize];
+    for node in nodes {
+        let store = node.op_store.read().await;
+        for r in store.op_list.values() {
+            let sec = (r.op_id.loc() / SECTOR_SIZE) as usize;
+            if r.created_at >= t_pub {
+                new[sec].insert(r.op_id.clone());
+            } else {
+                old[sec].insert(r.op_id.clone());
+            }
+        }
+    }
+    let f = |v: Vec<HashSet<kitsune2_api::OpId>>| {
+        v.into_iter().map(|h| h.into_iter().collect()).collect()
+    };
+    (f(old), f(new))
+}
+
+/// Claimed copies against copies on disk. A disk copy of a sector is a
+/// survivor whose store holds every reference op in that sector, whether
+/// or not it still claims the sector. Kitsune2 and Holochain never erase
+/// on shrink, so a sector nobody claims may still be on someone's disk:
+/// recoverable, but invisible to gossip.
+async fn disk_report(
+    rule: &str,
+    n: usize,
+    target: u32,
+    when: &str,
+    live: &[&kitsune2_gossip::harness::K2GossipFunctionalTestHarness],
+    disk_ref: &DiskRef,
+    cov: &[u32],
+) {
+    use std::collections::HashSet;
+    let mut held: Vec<HashSet<kitsune2_api::OpId>> = Vec::new();
+    for node in live {
+        let store = node.op_store.read().await;
+        held.push(store.op_list.keys().cloned().collect());
+    }
+    for (label, by_sector) in [("start-up", &disk_ref.0), ("new", &disk_ref.1)]
+    {
+        let (mut with_data, mut unclaimed, mut recoverable, mut gone) =
+            (0usize, 0usize, 0usize, 0usize);
+        let (mut below_claim, mut below_disk) = (0usize, 0usize);
+        let (mut sum_claim, mut sum_disk, mut min_disk) =
+            (0u64, 0u64, u32::MAX);
+        for (sec, ops) in by_sector.iter().enumerate() {
+            if ops.is_empty() {
+                continue;
+            }
+            with_data += 1;
+            let disk = held
+                .iter()
+                .filter(|h| ops.iter().all(|op| h.contains(op)))
+                .count() as u32;
+            let claim = cov[sec];
+            sum_claim += claim as u64;
+            sum_disk += disk as u64;
+            min_disk = min_disk.min(disk);
+            below_claim += (claim < target) as usize;
+            below_disk += (disk < target) as usize;
+            if claim == 0 {
+                unclaimed += 1;
+                if disk > 0 {
+                    recoverable += 1;
+                } else {
+                    gone += 1;
+                }
+            }
+        }
+        let d = with_data.max(1) as f64;
+        println!(
+            "DISK {rule} N={n} R={target} {when}, {label} data: {with_data} sectors \
+             hold some; mean copies claimed {:.1}, on disk {:.1} (fewest on disk \
+             {}); below R claimed {below_claim}, on disk {below_disk}; nobody \
+             claims {unclaimed}, of which on a survivor's disk {recoverable}, \
+             on no disk {gone}",
+            sum_claim as f64 / d,
+            sum_disk as f64 / d,
+            if with_data == 0 { 0 } else { min_disk }
+        );
+    }
+}
+
 async fn dieoff(
     rule: &str,
     target: u32,
@@ -581,6 +675,7 @@ async fn dieoff(
     // New data first, as apps would publish it: one op at each node, in
     // its own arc, then time to spread to the other holders before the
     // kill (SCALE_PUBLISH=0 turns it off).
+    let t_pub = kitsune2_api::Timestamp::now();
     if env("SCALE_PUBLISH", 1u32) == 1 {
         let mut published = 0;
         for h in &harnesses {
@@ -593,6 +688,9 @@ async fn dieoff(
         );
     }
 
+    // Reference data for the disk count: every op any node holds now.
+    let disk_ref = disk_reference(&harnesses, t_pub).await;
+
     // (2) One real die-off: drop k random nodes, watch the survivors.
     let dead = rng.pick(n, k);
     let lost_now = orphaned(settled, &dead);
@@ -603,6 +701,12 @@ async fn dieoff(
         .collect();
     let mut dead_ids: Vec<String> =
         dead.iter().map(|&i| settled[i].0.clone()).collect();
+    {
+        let live: Vec<_> = survivors.iter().collect();
+        let cov = coverage(&agents(&live).await);
+        disk_report(rule, n, target, "at the kill", &live, &disk_ref, &cov)
+            .await;
+    }
     let ev0 = events().lock().unwrap().len();
     let gl0 = grow_log().lock().unwrap().len();
     let start = tokio::time::Instant::now();
@@ -617,6 +721,9 @@ async fn dieoff(
     let mut back_at: Option<f64> = None;
     let mut back2_at: Option<f64> = None;
     let mut worst_zero = 0usize;
+    // Storage after the kill: the most copies at once, and when.
+    let mut peak_copies = 0u32;
+    let mut peak_at = 0f64;
     let mut last_report = start;
     let (mut data_hidden_ss, mut data_true_below_ss, mut data_claimed_below_ss) =
         (0f64, 0f64, 0f64);
@@ -669,6 +776,11 @@ async fn dieoff(
         let zero = cov.iter().filter(|&&c| c == 0).count();
         let below = cov.iter().filter(|&&c| c < target).count();
         worst_zero = worst_zero.max(zero);
+        let copies_now: u32 = cov.iter().sum();
+        if copies_now > peak_copies {
+            peak_copies = copies_now;
+            peak_at = start.elapsed().as_secs_f64();
+        }
         // Claimed copies against copies that hold the data.
         let flags = vec![true; live.len()];
         let dc = data_check(&live, &flags, &flags, target).await;
@@ -709,6 +821,37 @@ async fn dieoff(
         if (!wave2_pending && healed)
             || start.elapsed() >= Duration::from_secs(recover_s)
         {
+            // Optional: keep watching storage for SCALE_WATCH_S (default
+            // 0) s after the heal, so a growth stampede that peaks after
+            // the count first reaches R is still seen.
+            let watch_s: u64 = env("SCALE_WATCH_S", 0);
+            let watch = tokio::time::Instant::now();
+            let mut copies_end: u32 = cov.iter().sum();
+            while watch.elapsed() < Duration::from_secs(watch_s) {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let v = agents(&live).await;
+                copies_end = coverage(&v).iter().sum();
+                if copies_end > peak_copies {
+                    peak_copies = copies_end;
+                    peak_at = start.elapsed().as_secs_f64();
+                }
+            }
+            {
+                let v = agents(&live).await;
+                disk_report(
+                    rule,
+                    n,
+                    target,
+                    "at the end",
+                    &live,
+                    &disk_ref,
+                    &coverage(&v),
+                )
+                .await;
+            }
+            println!(
+                "PEAK {rule} N={n} R={target}: after the kill, most copies at once {peak_copies} at {peak_at:.0}s;                  copies {watch_s}s after the heal {copies_end}"
+            );
             // The check above, then SCALE_FOLLOW_S (default 30) s more:
             // does real holding catch up with what is claimed?
             let follow_s: u64 = env("SCALE_FOLLOW_S", 30);
