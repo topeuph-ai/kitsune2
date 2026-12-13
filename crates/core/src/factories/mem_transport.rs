@@ -186,6 +186,13 @@ impl TxImp for MemTransport {
                         .await;
                     return Err(K2Error::other("offline"));
                 }
+                (None, None) if partitioned(&self.this_url, &peer) => {
+                    let _ = self
+                        .handler
+                        .set_unresponsive(peer, Timestamp::now())
+                        .await;
+                    return Err(K2Error::other("partitioned"));
+                }
                 (None, None) => {
                     if take_rehandshake(&self.this_url, &peer) {
                         self.rehandshake(&peer).await;
@@ -756,6 +763,41 @@ fn take_rehandshake(this: &Url, peer: &Url) -> bool {
     let mut m = m.lock().expect("poison");
     m.get_mut(this)
         .is_some_and(|done| done.insert(peer.clone()))
+}
+
+static MEM_PARTITION: OnceLock<Mutex<HashMap<Url, u8>>> = OnceLock::new();
+
+/// Test-only: split the mem-transport network. Each node gets a group;
+/// nodes in different groups cannot reach each other (both sides mark the
+/// other unresponsive, as over a real network split), while each group
+/// keeps running. `None` heals the split: every node re-handshakes with
+/// each peer it next contacts, as after a reconnect.
+pub fn set_mem_transport_partition(groups: Option<HashMap<Url, u8>>) {
+    let mut map = MEM_PARTITION
+        .get_or_init(Default::default)
+        .lock()
+        .expect("poison");
+    match groups {
+        Some(g) => *map = g,
+        None => {
+            let mut re = REHANDSHAKE
+                .get_or_init(Default::default)
+                .lock()
+                .expect("poison");
+            for url in map.keys() {
+                re.insert(url.clone(), HashSet::new());
+            }
+            map.clear();
+        }
+    }
+}
+
+fn partitioned(a: &Url, b: &Url) -> bool {
+    let Some(m) = MEM_PARTITION.get() else {
+        return false;
+    };
+    let m = m.lock().expect("poison");
+    matches!((m.get(a), m.get(b)), (Some(x), Some(y)) if x != y)
 }
 
 fn offline_kind(url: &Url) -> Option<OfflineKind> {

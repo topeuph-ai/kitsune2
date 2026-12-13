@@ -44,6 +44,15 @@
 //! (default 2000; 0 = off, as in runs before 2026-12-07), and any gossip
 //! message from a peer lifts its mark (`recheck_marked_interval_ms`).
 //!
+//! Network split (CHURN_SPLIT_AT_S > 0, default off): at that time a
+//! random CHURN_SPLIT_PCT (default 30) of the nodes is cut off from the
+//! rest for CHURN_SPLIT_FOR_S (default 120) seconds. Both sides keep
+//! running and mark the other side unresponsive. Reported in a SPLIT
+//! line: below R counted within each side, peak storage, copying, how
+//! fast each side got back to R, and how fast storage came back down
+//! after the heal. For a pure split, set CHURN_P_PERMILLE=0 and
+//! CHURN_BURST_PCT=0.
+//!
 //! Rule as in sharding_scale: CHURN_RULE default|v7, CHURN_TARGET (5),
 //! CHURN_REPAIR=1 for V4, CHURN_NODES (50), CHURN_SEED.
 #![cfg(feature = "sharding")]
@@ -52,7 +61,9 @@ mod common;
 
 use common::*;
 use kitsune2_api::{AgentInfoSigned, DhtArc, Timestamp, Url};
-use kitsune2_core::factories::{OfflineKind, set_mem_transport_offline};
+use kitsune2_core::factories::{
+    OfflineKind, set_mem_transport_offline, set_mem_transport_partition,
+};
 use kitsune2_dht::SECTOR_SIZE;
 use kitsune2_gossip::harness::{
     K2GossipFunctionalTestFactory, set_sharding_paused,
@@ -158,6 +169,9 @@ async fn churn() {
     let p_leave: f64 = env::<f64>("CHURN_P_PERMILLE", 10.0) / 1000.0;
     let burst_at: u64 = env("CHURN_BURST_AT_S", 300);
     let burst_pct: f64 = env("CHURN_BURST_PCT", 20.0);
+    let split_at: u64 = env("CHURN_SPLIT_AT_S", 0);
+    let split_pct: f64 = env("CHURN_SPLIT_PCT", 30.0);
+    let split_for: u64 = env("CHURN_SPLIT_FOR_S", 120);
     let seed: u64 = env("CHURN_SEED", 0);
     let seed = if seed == 0 {
         u64::from_le_bytes(
@@ -294,6 +308,18 @@ async fn churn() {
     let mut data_last = DataCheck::default();
     let (mut lost_ops_worst, mut lost_secs_worst) = (0usize, 0usize);
     let dt = 0.5;
+    // Split state: per node group (0 majority, 1 minority) while split.
+    let mut split_rng = Rng(seed ^ 0x5911_7000_0000_0001);
+    let mut split_groups: Option<Vec<u8>> = None;
+    let mut split_done = false;
+    let mut split_start: Option<tokio::time::Instant> = None;
+    let mut heal_at: Option<tokio::time::Instant> = None;
+    let (mut side_below_ss, mut split_copied) = (0f64, 0u64);
+    let mut side_worst = [0usize; 2];
+    let mut side_back: [Option<f64>; 2] = [None, None];
+    let (mut stored_before_split, mut peak_split, mut peak_after_heal) =
+        (0u32, 0u32, 0u32);
+    let mut down_after_heal: Option<f64> = None;
 
     while start.elapsed() < Duration::from_secs(churn_s) {
         let now = tokio::time::Instant::now();
@@ -344,15 +370,90 @@ async fn churn() {
             }
         }
 
+        // Network split and heal.
+        if split_at > 0
+            && !split_done
+            && split_groups.is_none()
+            && start.elapsed() >= Duration::from_secs(split_at)
+        {
+            let k = (n as f64 * split_pct / 100.0).round() as usize;
+            let mut pick: Vec<usize> = (0..n).collect();
+            for i in 0..k {
+                let j = i + (split_rng.next() as usize) % (n - i);
+                pick.swap(i, j);
+            }
+            let mut g = vec![0u8; n];
+            for &i in &pick[..k] {
+                g[i] = 1;
+            }
+            set_mem_transport_partition(Some(
+                slots
+                    .iter()
+                    .zip(&g)
+                    .map(|(s, &x)| (s.url.clone(), x))
+                    .collect(),
+            ));
+            stored_before_split =
+                agents(&all).await.iter().map(|(_, _, r)| width(*r)).sum();
+            println!(
+                "  split at {:.0}s: {k} of {n} nodes cut off from the rest for {split_for} s (stored {stored_before_split})",
+                start.elapsed().as_secs_f64()
+            );
+            split_groups = Some(g);
+            split_start = Some(tokio::time::Instant::now());
+        }
+        if let Some(t) = split_start
+            && split_groups.is_some()
+            && t.elapsed() >= Duration::from_secs(split_for)
+        {
+            set_mem_transport_partition(None);
+            split_groups = None;
+            split_done = true;
+            heal_at = Some(tokio::time::Instant::now());
+            println!("  heal at {:.0}s", start.elapsed().as_secs_f64());
+        }
+
         // Measure.
         let view = agents(&all).await;
         let w: Vec<u32> = view.iter().map(|(_, _, r)| width(*r)).collect();
         for (a, b) in prev_w.iter().zip(&w) {
             if b > a {
                 copied += (b - a) as u64;
+                if split_groups.is_some() || heal_at.is_some() {
+                    split_copied += (b - a) as u64;
+                }
             }
         }
         prev_w = w.clone();
+        let stored_now: u32 = w.iter().sum();
+        if let Some(g) = &split_groups {
+            peak_split = peak_split.max(stored_now);
+            let el = split_start.unwrap().elapsed().as_secs_f64();
+            for side in 0..2u8 {
+                let sv: Vec<AgentView> = view
+                    .iter()
+                    .zip(&slots)
+                    .zip(g)
+                    .filter(|((_, s), x)| **x == side && s.away.is_none())
+                    .map(|((v, _), _)| v.clone())
+                    .collect();
+                let b = coverage(&sv).iter().filter(|&&c| c < target).count();
+                side_below_ss += b as f64 * dt;
+                let i = side as usize;
+                side_worst[i] = side_worst[i].max(b);
+                if b == 0 && side_back[i].is_none() && el > 1.0 {
+                    side_back[i] = Some(el);
+                }
+            }
+        }
+        if let Some(h) = heal_at {
+            peak_after_heal = peak_after_heal.max(stored_now);
+            if down_after_heal.is_none()
+                && stored_now as f64 <= stored_before_split as f64 * 1.1
+            {
+                down_after_heal = Some(h.elapsed().as_secs_f64());
+            }
+        }
         stored_sum += w.iter().sum::<u32>() as f64;
         samples += 1;
         let online_view: Vec<AgentView> = view
@@ -427,6 +528,24 @@ async fn churn() {
             );
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+
+    if split_at > 0 {
+        if split_groups.is_some() {
+            set_mem_transport_partition(None);
+        }
+        let f = |x: Option<f64>| {
+            x.map_or("never".to_string(), |v| format!("{v:.0}s"))
+        };
+        println!(
+            "SPLIT {label}: {split_pct:.0}% cut off for {split_for}s; below R within each side {side_below_ss:.0} sector-s (worst at once: majority {}, minority {}); each side back at R after: majority {}, minority {}; stored before {stored_before_split}, peak during split {peak_split} ({:.2}x), peak after heal {peak_after_heal}; copied during split and after {split_copied}; storage back within 10% of before {} after the heal",
+            side_worst[0],
+            side_worst[1],
+            f(side_back[0]),
+            f(side_back[1]),
+            peak_split as f64 / stored_before_split.max(1) as f64,
+            f(down_after_heal)
+        );
     }
 
     // Tail: everyone due back returns; watch the recovery.
