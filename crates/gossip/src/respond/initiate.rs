@@ -125,6 +125,13 @@ impl K2Gossip {
 
         let dht_op_count = self.dht.read().await.op_count();
 
+        // Test-only: hold the accept back, so the initiator's arc can
+        // change while its round is in flight.
+        let delay = accept_delay();
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+
         Ok(Some(GossipMessage::Accept(K2GossipAcceptMessage {
             session_id: initiate.session_id,
             participating_agents: encode_agent_ids(our_agents),
@@ -179,6 +186,23 @@ impl K2Gossip {
 
         Ok(true)
     }
+}
+
+static ACCEPT_DELAY_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Test-only: delay every accept this process sends. Process-wide.
+pub(crate) fn accept_delay_set(delay: std::time::Duration) {
+    ACCEPT_DELAY_MS.store(
+        delay.as_millis() as u64,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+fn accept_delay() -> std::time::Duration {
+    std::time::Duration::from_millis(
+        ACCEPT_DELAY_MS.load(std::sync::atomic::Ordering::Relaxed),
+    )
 }
 
 #[cfg(test)]

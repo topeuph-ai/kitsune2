@@ -403,6 +403,79 @@ pub struct LostOp {
     pub first_two: Option<Timestamp>,
 }
 
+/// A recorded op that some online node claims (its sector is in the
+/// node's arc) without holding it: the cause of "counted at R but truly
+/// below it".
+#[derive(Debug, Clone)]
+pub struct MissingOp {
+    pub op: kitsune2_api::OpId,
+    pub author: Option<String>,
+    pub created: Timestamp,
+    /// Online nodes claiming the op's sector without the op.
+    pub lacking: Vec<usize>,
+    /// Online nodes claiming the op's sector with the op.
+    pub having: Vec<usize>,
+    /// Nodes holding the op without claiming its sector (any state).
+    pub unclaimed_holders: Vec<usize>,
+}
+
+/// Recorded ops older than [`DATA_GRACE`] that an online node claims but
+/// does not hold.
+pub async fn missing_detail(
+    nodes: &[&K2GossipFunctionalTestHarness],
+    online: &[bool],
+) -> Vec<MissingOp> {
+    use std::collections::HashSet;
+    let cutoff = (Timestamp::now() - DATA_GRACE).expect("cutoff");
+    let mut held: Vec<HashSet<kitsune2_api::OpId>> = Vec::new();
+    let mut ranges = Vec::new();
+    for node in nodes {
+        held.push(node.op_store.read().await.op_list.keys().cloned().collect());
+        let agents = node.space.local_agent_store().get_all().await.unwrap();
+        ranges.push(
+            agents
+                .first()
+                .and_then(|a| sectors(a.get_cur_storage_arc())),
+        );
+    }
+    let claims = |i: usize, sec: u32| {
+        ranges[i].is_some_and(|(s, e): (u32, u32)| sec >= s && sec < e)
+    };
+    let mut out = Vec::new();
+    for (op, t, a) in ledger().lock().unwrap().iter() {
+        if *t >= cutoff {
+            continue;
+        }
+        let sec = op.loc() / SECTOR_SIZE;
+        let mut m = MissingOp {
+            op: op.clone(),
+            author: a.clone(),
+            created: *t,
+            lacking: vec![],
+            having: vec![],
+            unclaimed_holders: vec![],
+        };
+        for i in 0..nodes.len() {
+            let has = held[i].contains(op);
+            if claims(i, sec) {
+                if online[i] {
+                    if has {
+                        m.having.push(i);
+                    } else {
+                        m.lacking.push(i);
+                    }
+                }
+            } else if has {
+                m.unclaimed_holders.push(i);
+            }
+        }
+        if !m.lacking.is_empty() {
+            out.push(m);
+        }
+    }
+    out
+}
+
 /// Recorded ops older than [`DATA_GRACE`] held by no node in `keep`.
 pub async fn lost_detail(
     nodes: &[&K2GossipFunctionalTestHarness],

@@ -66,7 +66,8 @@ use kitsune2_core::factories::{
 };
 use kitsune2_dht::SECTOR_SIZE;
 use kitsune2_gossip::harness::{
-    K2GossipFunctionalTestFactory, set_sharding_paused,
+    K2GossipFunctionalTestFactory, K2GossipFunctionalTestHarness,
+    set_sharding_paused,
 };
 use kitsune2_gossip::{K2GossipConfig, K2ShardingConfig};
 use kitsune2_test_utils::space::TEST_SPACE_ID;
@@ -136,6 +137,52 @@ struct Slot {
     returned: Option<Timestamp>,
     /// When it last left.
     left: Option<Timestamp>,
+}
+
+/// Print the ops behind sectors counted at R but truly below it: claimed
+/// by at least `target` online nodes, held by fewer. At most 30 lines a
+/// run.
+#[allow(clippy::too_many_arguments)]
+async fn report_hidden(
+    label: &str,
+    all: &[&K2GossipFunctionalTestHarness],
+    online: &[bool],
+    target: u32,
+    agents: &[String],
+    t: f64,
+    printed: &mut usize,
+) {
+    if *printed >= 30 {
+        return;
+    }
+    let now = Timestamp::now();
+    for m in missing_detail(all, online).await {
+        let (h, l) = (m.having.len() as u32, m.lacking.len() as u32);
+        if h >= target || h + l < target {
+            continue;
+        }
+        let author = m
+            .author
+            .as_ref()
+            .and_then(|a| agents.iter().position(|x| x == a));
+        println!(
+            "HIDDEN {label} t={t:.0}s: op in sector {} written {:.0}s ago by {}; \
+             claimers without it {:?}; with it {:?}; holders not claiming it {:?}",
+            m.op.loc() / SECTOR_SIZE,
+            (now.as_micros() - m.created.as_micros()) as f64 / 1e6,
+            author.map_or("start-up".to_string(), |i| format!(
+                "node {i} ({})",
+                if online[i] { "online" } else { "away" }
+            )),
+            m.lacking,
+            m.having,
+            m.unclaimed_holders,
+        );
+        *printed += 1;
+        if *printed >= 30 {
+            return;
+        }
+    }
 }
 
 fn width(r: Option<(u32, u32)>) -> u32 {
@@ -311,6 +358,11 @@ async fn churn() {
     // Split state: per node group (0 majority, 1 minority) while split.
     let mut split_rng = Rng(seed ^ 0x5911_7000_0000_0001);
     let mut split_groups: Option<Vec<u8>> = None;
+    // Groups of the last split, kept for the end-of-run diagnostics.
+    let mut last_groups: Vec<u8> = Vec::new();
+    let agent_names: Vec<String> =
+        slots.iter().map(|s| format!("{:?}", s.agent)).collect();
+    let mut hidden_printed = 0usize;
     let mut split_done = false;
     let mut split_start: Option<tokio::time::Instant> = None;
     let mut heal_at: Option<tokio::time::Instant> = None;
@@ -399,6 +451,7 @@ async fn churn() {
                 "  split at {:.0}s: {k} of {n} nodes cut off from the rest for {split_for} s (stored {stored_before_split})",
                 start.elapsed().as_secs_f64()
             );
+            last_groups = g.clone();
             split_groups = Some(g);
             split_start = Some(tokio::time::Instant::now());
         }
@@ -507,6 +560,18 @@ async fn churn() {
                 .map(|s| !matches!(s.away, Some(None)))
                 .collect();
             let dc = data_check(&all, &online, &keep, target).await;
+            if dc.hidden > 0 && split_groups.is_none() {
+                report_hidden(
+                    &label,
+                    &all,
+                    &online,
+                    target,
+                    &agent_names,
+                    start.elapsed().as_secs_f64(),
+                    &mut hidden_printed,
+                )
+                .await;
+            }
             data_hidden_ss += dc.hidden as f64 * dt5;
             data_true_below_ss += dc.true_below as f64 * dt5;
             data_claimed_below_ss += dc.claimed_below as f64 * dt5;
@@ -589,6 +654,18 @@ async fn churn() {
                 .map(|s| !matches!(s.away, Some(None)))
                 .collect();
             let dc = data_check(&all, &online, &keep, target).await;
+            if dc.hidden > 0 && split_groups.is_none() {
+                report_hidden(
+                    &label,
+                    &all,
+                    &online,
+                    target,
+                    &agent_names,
+                    start.elapsed().as_secs_f64(),
+                    &mut hidden_printed,
+                )
+                .await;
+            }
             data_hidden_ss += dc.hidden as f64 * dt5;
             data_true_below_ss += dc.true_below as f64 * dt5;
             data_claimed_below_ss += dc.claimed_below as f64 * dt5;
@@ -766,6 +843,7 @@ async fn churn() {
             (b.as_micros() - a.as_micros()) as f64 / 1e6
         };
         let now = Timestamp::now();
+        let side_of = |i: usize| last_groups.get(i).copied().unwrap_or(0);
         let lost = lost_detail(&all, &keep).await;
         for l in lost.iter().take(10) {
             let author = l.author.as_ref().and_then(|a| {
@@ -808,6 +886,38 @@ async fn churn() {
         if lost.is_empty() {
             println!("LOST {label}: none");
         }
+        // Why a sector is counted at R but truly below it: which op the
+        // claimers lack, and who holds it.
+        let online: Vec<bool> =
+            slots.iter().map(|s| s.away.is_none()).collect();
+        let missing = missing_detail(&all, &online).await;
+        for m in missing.iter().take(10) {
+            let author = m.author.as_ref().and_then(|a| {
+                slots.iter().position(|s| format!("{:?}", s.agent) == *a)
+            });
+            println!(
+                "MISSING {label}: op in sector {} written {:.0}s ago by {}; \
+                 claimers without it {:?}; claimers with it {:?}; \
+                 holders not claiming the sector {:?}; split side of each \
+                 (without/with/unclaimed): {:?} / {:?} / {:?}",
+                m.op.loc() / SECTOR_SIZE,
+                secs(m.created, now),
+                author.map_or("start-up".to_string(), |i| format!("node {i}")),
+                m.lacking,
+                m.having,
+                m.unclaimed_holders,
+                m.lacking.iter().map(|&i| side_of(i)).collect::<Vec<_>>(),
+                m.having.iter().map(|&i| side_of(i)).collect::<Vec<_>>(),
+                m.unclaimed_holders
+                    .iter()
+                    .map(|&i| side_of(i))
+                    .collect::<Vec<_>>(),
+            );
+        }
+        println!(
+            "MISSING {label}: {} ops claimed without the data",
+            missing.len()
+        );
     }
     for s in slots.iter_mut() {
         if s.away.is_some() {

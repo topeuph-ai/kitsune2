@@ -158,6 +158,11 @@ pub(crate) struct K2Gossip {
     /// would start.
     pub(crate) bookmark_arcs:
         Arc<std::sync::Mutex<HashMap<Url, kitsune2_dht::ArcSet>>>,
+    /// Our arc set when we last asked each peer for new ops, until the
+    /// reply arrives. The reply covers this arc set, not the one we hold
+    /// when it lands, so this is what goes into `bookmark_arcs`.
+    pub(crate) asked_arcs:
+        Arc<std::sync::Mutex<HashMap<Url, kitsune2_dht::ArcSet>>>,
 }
 
 impl K2Gossip {
@@ -203,6 +208,7 @@ impl K2Gossip {
             #[cfg(feature = "sharding")]
             _sharding: Default::default(),
             bookmark_arcs: Default::default(),
+            asked_arcs: Default::default(),
         };
 
         let gossip = Arc::new(gossip);

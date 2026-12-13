@@ -606,6 +606,13 @@ pub fn set_sharding_ignore_unresponsive(on: bool) {
     crate::sharding::view_delay_ignore_unresponsive(on);
 }
 
+/// Delay every gossip accept sent in this process, so an initiator's arc
+/// can change while its round is in flight (to force the bookmark race).
+/// Zero restores normal behaviour.
+pub fn set_gossip_accept_delay(delay: std::time::Duration) {
+    crate::respond::initiate::accept_delay_set(delay);
+}
+
 /// Pause or resume one agent's sharding controller (it makes no
 /// decisions while paused), to model a node that is asleep.
 #[cfg(feature = "sharding")]

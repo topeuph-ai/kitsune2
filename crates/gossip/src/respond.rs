@@ -18,7 +18,7 @@ mod disc_sector_details_diff;
 mod disc_sector_details_diff_response;
 mod disc_sectors_diff;
 mod hashes;
-mod initiate;
+pub(crate) mod initiate;
 mod no_diff;
 mod ring_sector_details_diff;
 mod ring_sector_details_diff_response;
@@ -292,12 +292,19 @@ impl K2Gossip {
             .await?;
 
         // Remember the arc set this bookmark now covers, so a later
-        // widening can be detected in get_request_new_since.
-        if let Ok((_, our_arc_set)) = self.local_agent_state().await {
+        // widening can be detected in get_request_new_since. That is the
+        // arc set we held when we asked, not now: if we widened while the
+        // round was in flight, the reply did not cover the new sectors.
+        let asked = self.asked_arcs.lock().expect("poison").remove(&from_peer);
+        let covered = match asked {
+            Some(a) => Some(a),
+            None => self.local_agent_state().await.ok().map(|(_, s)| s),
+        };
+        if let Some(covered) = covered {
             self.bookmark_arcs
                 .lock()
                 .expect("poison")
-                .insert(from_peer.clone(), our_arc_set);
+                .insert(from_peer.clone(), covered);
         }
 
         if previous_bookmark
@@ -371,6 +378,16 @@ impl K2Gossip {
         // the bookmark would skip recent ops in the new sectors, so go back
         // to where a new peer would start.
         let (_, our_arc_set) = self.local_agent_state().await?;
+        // Note what this request covers, for update_new_ops_bookmark. With
+        // two rounds in flight with one peer, keep the narrower.
+        {
+            let mut asked = self.asked_arcs.lock().expect("poison");
+            let covered = match asked.get(&target_peer_url) {
+                Some(prev) => prev.intersection(&our_arc_set),
+                None => our_arc_set.clone(),
+            };
+            asked.insert(target_peer_url.clone(), covered);
+        }
         let widened = self
             .bookmark_arcs
             .lock()

@@ -122,6 +122,7 @@ impl RespondTestHarness {
                 #[cfg(feature = "sharding")]
                 _sharding: Default::default(),
                 bookmark_arcs: Default::default(),
+                asked_arcs: Default::default(),
             },
             rx,
             _transport: transport,

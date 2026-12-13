@@ -344,11 +344,15 @@ impl CoreFetch {
                 }
             };
             if peer_url_unresponsive {
-                state
+                let dropped = state
                     .lock()
                     .expect("poisoned")
                     .requests
-                    .remove(&(op_id.clone(), peer_url.clone()));
+                    .remove(&(op_id.clone(), peer_url.clone()))
+                    .is_some();
+                if dropped {
+                    forget_new_ops_bookmark(&peer_meta_store, &peer_url).await;
+                }
             }
 
             // Do nothing if op id is no longer in the set of requests to send.
@@ -377,24 +381,31 @@ impl CoreFetch {
 
             // Send fetch request to peer.
             let data = serialize_request_message(vec![op_id.clone()]);
-            if let Err(err) = transport
-                .send_module(
-                    peer_url.clone(),
-                    space_id.clone(),
-                    MOD_NAME.to_string(),
-                    data,
-                )
-                .await
-            {
+            let sent = if fetch_send_fails(&peer_url) {
+                Err(K2Error::other("fetch send forced to fail (test)"))
+            } else {
+                transport
+                    .send_module(
+                        peer_url.clone(),
+                        space_id.clone(),
+                        MOD_NAME.to_string(),
+                        data,
+                    )
+                    .await
+            };
+            if let Err(err) = sent {
                 tracing::warn!(
                     ?op_id,
                     ?peer_url,
                     "could not send fetch request: {err}."
                 );
                 // Remove all requests to that peer and notify if drained.
-                let mut lock = state.lock().expect("poisoned");
-                lock.requests.retain(|(_, a), _| *a != peer_url);
-                Self::notify_listeners_if_queue_drained(lock);
+                {
+                    let mut lock = state.lock().expect("poisoned");
+                    lock.requests.retain(|(_, a), _| *a != peer_url);
+                    Self::notify_listeners_if_queue_drained(lock);
+                }
+                forget_new_ops_bookmark(&peer_meta_store, &peer_url).await;
             }
         }
     }
@@ -531,5 +542,48 @@ impl Drop for CoreFetch {
         for t in self.tasks.iter() {
             t.abort();
         }
+    }
+}
+
+static FETCH_SEND_FAILS: std::sync::OnceLock<
+    Mutex<std::collections::HashSet<Url>>,
+> = std::sync::OnceLock::new();
+
+/// Test-only: make every fetch request sent to `url` fail as a failed
+/// transport send does (all queued requests to that peer are dropped),
+/// while gossip with the peer carries on. Process-wide.
+pub fn set_fetch_send_fails(url: &Url, on: bool) {
+    let mut set = FETCH_SEND_FAILS
+        .get_or_init(Default::default)
+        .lock()
+        .expect("poison");
+    if on {
+        set.insert(url.clone());
+    } else {
+        set.remove(url);
+    }
+}
+
+fn fetch_send_fails(url: &Url) -> bool {
+    FETCH_SEND_FAILS
+        .get()
+        .is_some_and(|s| s.lock().expect("poison").contains(url))
+}
+
+/// A dropped request is never sent again, and gossip's new-ops bookmark
+/// for the peer has already moved past the op, while the DHT diff leaves
+/// out the last 15-30 minutes. So the op would stay missing for that long,
+/// though its sector may already be claimed. Forget the bookmark (the key
+/// gossip keeps it under), so the next round with the peer offers recent
+/// ops again.
+async fn forget_new_ops_bookmark(
+    peer_meta_store: &DynPeerMetaStore,
+    peer: &Url,
+) {
+    if let Err(err) = peer_meta_store
+        .delete(peer.clone(), "gossip:new_ops_bookmark".to_string())
+        .await
+    {
+        tracing::debug!(?err, ?peer, "could not forget new-ops bookmark");
     }
 }
