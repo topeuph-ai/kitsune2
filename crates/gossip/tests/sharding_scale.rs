@@ -595,6 +595,9 @@ async fn disk_report(
         let (mut with_data, mut unclaimed, mut recoverable, mut gone) =
             (0usize, 0usize, 0usize, 0usize);
         let (mut below_claim, mut below_disk) = (0usize, 0usize);
+        // Sectors with no survivor holding their data, claimed or not: a
+        // sector re-claimed after the kill can still have lost its data.
+        let mut no_disk = 0usize;
         let (mut sum_claim, mut sum_disk, mut min_disk) =
             (0u64, 0u64, u32::MAX);
         for (sec, ops) in by_sector.iter().enumerate() {
@@ -612,6 +615,7 @@ async fn disk_report(
             min_disk = min_disk.min(disk);
             below_claim += (claim < target) as usize;
             below_disk += (disk < target) as usize;
+            no_disk += (disk == 0) as usize;
             if claim == 0 {
                 unclaimed += 1;
                 if disk > 0 {
@@ -627,7 +631,8 @@ async fn disk_report(
              hold some; mean copies claimed {:.1}, on disk {:.1} (fewest on disk \
              {}); below R claimed {below_claim}, on disk {below_disk}; nobody \
              claims {unclaimed}, of which on a survivor's disk {recoverable}, \
-             on no disk {gone}",
+             on no disk {gone}; on no survivor's disk at all (claimed or \
+             not) {no_disk}",
             sum_claim as f64 / d,
             sum_disk as f64 / d,
             if with_data == 0 { 0 } else { min_disk }
