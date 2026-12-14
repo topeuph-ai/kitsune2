@@ -25,7 +25,7 @@ use kitsune2_core::factories::{MemoryOp, set_fetch_send_fails};
 use kitsune2_gossip::K2GossipConfig;
 use kitsune2_gossip::harness::{
     K2GossipFunctionalTestFactory, K2GossipFunctionalTestHarness,
-    MemoryOpRecord, set_gossip_accept_delay,
+    MemoryOpRecord, set_gossip_accept_delay, set_sharding_paused,
 };
 use kitsune2_test_utils::random_bytes;
 use kitsune2_test_utils::space::TEST_SPACE_ID;
@@ -248,4 +248,99 @@ async fn bookmark_race_on_widen() {
         if without { " without X" } else { "" }
     );
     let _ = &p.t;
+}
+
+/// 4. `author_shrinks_with_only_copy`: in the churn test every hidden
+/// sector was one recent op held only by its author, who had since shrunk
+/// away from that sector while others claimed it (counted by claims, not
+/// data). B claims the full ring and has already gossiped with T; T writes
+/// X in the upper half and at once shrinks to the lower half. Gossip only
+/// covers the arcs both claim, so does B ever get X? `LAG_CONTROL=1`: T
+/// does not shrink.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "forcing test, run by hand"]
+async fn author_shrinks_with_only_copy() {
+    let control = std::env::var("LAG_CONTROL").is_ok_and(|v| v == "1");
+    let cfg = K2GossipConfig {
+        initiate_interval_ms: 250,
+        min_initiate_interval_ms: 250,
+        initial_initiate_interval_ms: 250,
+        initiate_jitter_ms: 50,
+        ..Default::default()
+    };
+    let f =
+        K2GossipFunctionalTestFactory::create(TEST_SPACE_ID, false, Some(cfg))
+            .await;
+    let t = f.new_instance().await;
+    let b = f.new_instance().await;
+    let t_info = t.join_local_agent(DhtArc::FULL).await;
+    // No sharding decisions: the arcs stay where the test puts them.
+    set_sharding_paused(t_info.agent.clone(), true);
+    let t_info = t
+        .force_storage_arc(t_info.agent.clone(), DhtArc::FULL)
+        .await;
+    let b_info = b.join_local_agent(DhtArc::FULL).await;
+    set_sharding_paused(b_info.agent.clone(), true);
+    let b_info = b
+        .force_storage_arc(b_info.agent.clone(), DhtArc::FULL)
+        .await;
+    b.space
+        .peer_store()
+        .insert(vec![t_info.clone()])
+        .await
+        .unwrap();
+    t.space
+        .peer_store()
+        .insert(vec![b_info.clone()])
+        .await
+        .unwrap();
+    let t_url = t_info.url.clone().expect("url");
+    // Let them gossip first, so B's bookmark on T is current.
+    let start = tokio::time::Instant::now();
+    let now = Timestamp::now();
+    while !b
+        .peer_meta_store
+        .new_ops_bookmark(t_url.clone())
+        .await
+        .unwrap()
+        .is_some_and(|bm| bm > now)
+    {
+        assert!(start.elapsed() < Duration::from_secs(20), "no gossip");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let lower = DhtArc::Arc(0, 0x7fff_ffff);
+    if !control {
+        let la =
+            t.space.local_agent_store().get_all().await.unwrap()[0].clone();
+        la.set_tgt_storage_arc_hint(lower);
+        let info = t.force_storage_arc(t_info.agent.clone(), lower).await;
+        b.space.peer_store().insert(vec![info]).await.unwrap();
+    }
+    // X is written after the shrink, so no round can carry it first: the
+    // state is the one the churn test ended in (T holds the only copy of a
+    // recent op in a sector T no longer claims).
+    let x = upper_op();
+    t.op_store
+        .write()
+        .await
+        .op_list
+        .insert(x.op_id.clone(), x.clone());
+    let start = tokio::time::Instant::now();
+    let mut got = None;
+    while start.elapsed() < WAIT {
+        if holds(&b, &x).await {
+            got = Some(start.elapsed().as_secs_f64());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    println!(
+        "LAG4 author shrinks with the only copy{}: B holds X {}; T still \
+         holds X {}; T claims {:?}; B claims {:?}",
+        if control { " (CONTROL, no shrink)" } else { "" },
+        show(got),
+        holds(&t, &x).await,
+        claimed(&t).await,
+        claimed(&b).await,
+    );
 }

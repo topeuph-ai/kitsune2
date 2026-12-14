@@ -143,6 +143,92 @@ struct Slot {
 /// by at least `target` online nodes, held by fewer. At most 30 lines a
 /// run.
 #[allow(clippy::too_many_arguments)]
+/// An op the author keeps publishing until R other nodes have held it.
+struct HcPending {
+    op_id: kitsune2_api::OpId,
+    author: usize,
+    last: tokio::time::Instant,
+    receipts: Vec<usize>,
+}
+
+#[derive(Default)]
+struct HcStats {
+    sends: u32,
+    resends: u32,
+    done: u32,
+}
+
+/// The author publishes `op_id` to every online node whose current arc
+/// covers it. Returns how many it was sent to.
+async fn hc_send(
+    all: &[&K2GossipFunctionalTestHarness],
+    slots: &[Slot],
+    author: usize,
+    op_id: &kitsune2_api::OpId,
+) -> u32 {
+    let mut n = 0;
+    for (j, h) in all.iter().enumerate() {
+        if j == author || slots[j].away.is_some() {
+            continue;
+        }
+        let arc = h.space.local_agent_store().get_all().await.unwrap()[0]
+            .get_cur_storage_arc();
+        if !arc.contains(op_id.loc()) {
+            continue;
+        }
+        let _ = all[author]
+            .space
+            .publish()
+            .publish_ops(
+                vec![kitsune2_api::PublishOp {
+                    op_id: op_id.clone(),
+                    metadata: None,
+                }],
+                slots[j].url.clone(),
+            )
+            .await;
+        n += 1;
+    }
+    n
+}
+
+/// Note receipts (online nodes other than the author now holding the op),
+/// drop ops with R of them, and re-send the rest every 60 s while the
+/// author is online.
+async fn hc_tick(
+    all: &[&K2GossipFunctionalTestHarness],
+    slots: &[Slot],
+    target: u32,
+    pending: &mut Vec<HcPending>,
+    hc: &mut HcStats,
+) {
+    let mut keep = Vec::with_capacity(pending.len());
+    for mut p in pending.drain(..) {
+        for (j, h) in all.iter().enumerate() {
+            if j != p.author
+                && slots[j].away.is_none()
+                && !p.receipts.contains(&j)
+                && h.op_store.read().await.op_list.contains_key(&p.op_id)
+            {
+                p.receipts.push(j);
+            }
+        }
+        if p.receipts.len() >= target as usize {
+            hc.done += 1;
+            continue;
+        }
+        if slots[p.author].away.is_none()
+            && p.last.elapsed() >= Duration::from_secs(60)
+        {
+            p.last = tokio::time::Instant::now();
+            hc.resends += 1;
+            hc.sends += hc_send(all, slots, p.author, &p.op_id).await;
+        }
+        keep.push(p);
+    }
+    *pending = keep;
+}
+
 async fn report_hidden(
     label: &str,
     all: &[&K2GossipFunctionalTestHarness],
@@ -348,6 +434,13 @@ async fn churn() {
     // Its own generator, so the churn schedule per seed is unchanged.
     let mut pub_rng = Rng(seed ^ 0x005e_ed0f_da7a);
     let mut published = 0u32;
+    // Holochain-style publishing (CHURN_HC_PUBLISH=1): the author sends each
+    // new op to every online node claiming its location, then re-sends every
+    // 60 s while online until R nodes other than itself have held it (the
+    // validation receipts Holochain waits for).
+    let hc_publish = env("CHURN_HC_PUBLISH", 0u32) == 1;
+    let mut hc_pending: Vec<HcPending> = Vec::new();
+    let mut hc = HcStats::default();
     let (mut data_hidden_ss, mut data_true_below_ss, mut data_claimed_below_ss) =
         (0f64, 0f64, 0f64);
     let (mut data_worst, mut data_worst_pairs, mut data_worst_nodes) =
@@ -544,12 +637,24 @@ async fn churn() {
                 .collect();
             if !on.is_empty() {
                 let i = on[(pub_rng.next() as usize) % on.len()];
-                if publish_new_op(all[i]).await {
+                if let Some(op_id) = write_new_op(all[i]).await {
                     published += 1;
+                    if hc_publish {
+                        hc.sends += hc_send(&all, &slots, i, &op_id).await;
+                        hc_pending.push(HcPending {
+                            op_id,
+                            author: i,
+                            last: tokio::time::Instant::now(),
+                            receipts: Vec::new(),
+                        });
+                    }
                 }
             }
         }
 
+        if hc_publish {
+            hc_tick(&all, &slots, target, &mut hc_pending, &mut hc).await;
+        }
         if data_next.elapsed() >= Duration::from_secs(5) {
             let dt5 = data_next.elapsed().as_secs_f64();
             data_next = tokio::time::Instant::now();
@@ -644,6 +749,9 @@ async fn churn() {
         let cov = coverage(&online_view);
         below_end = cov.iter().filter(|&&c| c < target).count();
         stored_end = online_view.iter().map(|(_, _, r)| width(*r)).sum();
+        if hc_publish {
+            hc_tick(&all, &slots, target, &mut hc_pending, &mut hc).await;
+        }
         if data_next.elapsed() >= Duration::from_secs(5) {
             let dt5 = data_next.elapsed().as_secs_f64();
             data_next = tokio::time::Instant::now();
@@ -885,6 +993,16 @@ async fn churn() {
         }
         if lost.is_empty() {
             println!("LOST {label}: none");
+        }
+        if hc_publish {
+            println!(
+                "HCPUB {label}: ops sent to {} claimers in all; {} re-sends; \
+                 {} ops reached R holders; {} still short at the end",
+                hc.sends,
+                hc.resends,
+                hc.done,
+                hc_pending.len()
+            );
         }
         // Why a sector is counted at R but truly below it: which op the
         // claimers lack, and who holds it.

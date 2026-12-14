@@ -530,13 +530,17 @@ pub const DATA_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
 /// must carry it to the other holders. Returns false if the node holds
 /// nothing.
 pub async fn publish_new_op(node: &K2GossipFunctionalTestHarness) -> bool {
+    write_new_op(node).await.is_some()
+}
+
+/// As [`publish_new_op`], returning the new op's id.
+pub async fn write_new_op(
+    node: &K2GossipFunctionalTestHarness,
+) -> Option<kitsune2_api::OpId> {
     let agents = node.space.local_agent_store().get_all().await.unwrap();
-    let Some((s, e)) = agents
+    let (s, e) = agents
         .first()
-        .and_then(|a| sectors(a.get_cur_storage_arc()))
-    else {
-        return false;
-    };
+        .and_then(|a| sectors(a.get_cur_storage_arc()))?;
     for _ in 0..10_000 {
         let op = MemoryOp::new(Timestamp::now(), random_bytes(256));
         let id = op.compute_op_id();
@@ -552,14 +556,14 @@ pub async fn publish_new_op(node: &K2GossipFunctionalTestHarness) -> bool {
         node.op_store.write().await.op_list.insert(
             id.clone(),
             MemoryOpRecord {
-                op_id: id,
+                op_id: id.clone(),
                 op_data: op.op_data,
                 created_at: op.created_at,
                 stored_at: Timestamp::now(),
                 processed: false,
             },
         );
-        return true;
+        return Some(id);
     }
-    false
+    None
 }
