@@ -333,8 +333,27 @@ impl TxSpaceHandler for TxHandlerTranslator {
             let core_space = self
                 .1
                 .upgrade()
-                .ok_or(K2Error::other("CoreSpace had been dropped."))?;
+                .ok_or(K2Error::other("CoreSpace has been dropped."))?;
             core_space.peer_meta_store.clear_unresponsive(peer).await
+        })
+    }
+
+    fn is_unresponsive(
+        &self,
+        peer: Url,
+        since: Timestamp,
+    ) -> BoxFut<'_, K2Result<bool>> {
+        Box::pin(async move {
+            let core_space = self
+                .1
+                .upgrade()
+                .ok_or(K2Error::other("CoreSpace has been dropped."))?;
+
+            core_space
+                .peer_meta_store
+                .get_unresponsive(peer)
+                .await
+                .map(|when| when.is_some_and(|when| when >= since))
         })
     }
 
