@@ -22,6 +22,8 @@
 //!   SCALE_KILL2_MODE=cluster kills around one region; SCALE_KILL2_PENDING
 //!   fires wave 2 once that many shrinks are pending; SCALE_KILL2_UNDETECTED=1
 //!   hides wave 2's deaths, for SCALE_KILL2_HIDE_S seconds (0 = to the end).
+//!   SCALE_JOIN_BATCH (default 0: all at once) joins the nodes in batches of
+//!   that size, SCALE_JOIN_GAP_S (default 30) seconds apart.
 //!
 //! Prints progress every 30 s and a summary line. Asserts nothing about
 //! speed; fails only if a sector drops below the target after every sector
@@ -122,14 +124,41 @@ async fn scale() {
     .with_sharding_config(config(target, v7));
     let mut harnesses = Vec::new();
     let mut infos: Vec<Arc<AgentInfoSigned>> = Vec::new();
-    for _ in 0..n {
-        let node = factory.new_instance().await;
-        seed_ops(&node).await;
-        infos.push(node.join_local_agent(DhtArc::FULL).await);
-        harnesses.push(node);
-    }
-    for node in &harnesses {
-        node.space.peer_store().insert(infos.clone()).await.unwrap();
+    // SCALE_JOIN_BATCH > 0: nodes join in batches of that size,
+    // SCALE_JOIN_GAP_S seconds apart, each joining a network that has
+    // already started to shrink (0 = everyone joins at once, as before).
+    let join_batch: usize = env("SCALE_JOIN_BATCH", 0usize);
+    let join_gap: u64 = env("SCALE_JOIN_GAP_S", 30u64);
+    let batch = if join_batch == 0 { n } else { join_batch };
+    while harnesses.len() < n {
+        if !harnesses.is_empty() {
+            tokio::time::sleep(Duration::from_secs(join_gap)).await;
+        }
+        let first_new = harnesses.len();
+        for _ in 0..batch.min(n - harnesses.len()) {
+            let node = factory.new_instance().await;
+            seed_ops(&node).await;
+            infos.push(node.join_local_agent(DhtArc::FULL).await);
+            harnesses.push(node);
+        }
+        // Everyone learns the newcomers; newcomers learn everyone's
+        // current infos (arcs may have shrunk since they were signed).
+        let mut known = infos.clone();
+        if first_new > 0 {
+            known.extend(
+                harnesses[0].space.peer_store().get_all().await.unwrap(),
+            );
+        }
+        for node in &harnesses {
+            node.space.peer_store().insert(known.clone()).await.unwrap();
+        }
+        if join_batch > 0 {
+            println!(
+                "  join: {} of {n} nodes up at {:.0}s",
+                harnesses.len(),
+                t_setup.elapsed().as_secs_f64()
+            );
+        }
     }
     let nodes: Vec<_> = harnesses.iter().collect();
     println!(
@@ -236,7 +265,14 @@ async fn scale() {
         if cov != last {
             last = cov.clone();
             stable_since = t;
-        } else if count(EXECUTED) > 0 && stable_since.elapsed() >= SETTLE {
+        } else if count(EXECUTED) > 0
+            && stable_since.elapsed() >= SETTLE
+            // A pause between shrinks is not settling: at 100 nodes the
+            // first few shrinks can be over 15 s apart. Settle once no node
+            // could still shrink, or after a long quiet spell regardless.
+            && (could_shrink(&now, target).is_empty()
+                || stable_since.elapsed() >= SETTLE * 4)
+        {
             break (true, now);
         }
         if t >= next_report {
