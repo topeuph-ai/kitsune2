@@ -112,7 +112,8 @@ fn config(wait_ms: u32) -> K2ShardingConfig {
         coordinated_growth: coordinated_growth(),
         critical_repair: true,
         real_only_growth: real_only_growth(),
-        expanding_repair: false,
+        // V4 (expanding repair), for comparing rules: CHAOS_REPAIR=1.
+        expanding_repair: env("CHAOS_REPAIR", 0) != 0,
         repair_stagger: 2.0,
         pinned: false,
         probe_sibling_holders: probe_holders(),

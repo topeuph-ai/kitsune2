@@ -542,6 +542,61 @@ fn orphaned(view: &[AgentView], dead: &[usize]) -> usize {
     cov.iter().filter(|&&c| c == 0).count()
 }
 
+/// SCALE_KILL_MODE=cluster: the burst the simulator's exploiter league
+/// found (polite-shrink `results/league.md`). Pick a random sector; kill
+/// the nodes whose arcs cover it first, then those whose arcs lie nearest
+/// it, but never a node whose death would leave some sector with no holder
+/// (the league's shield). May kill fewer than `k` if the shield refuses.
+fn pick_cluster(view: &[AgentView], k: usize, rng: &mut Rng) -> Vec<usize> {
+    let ns = NUM_SECTORS;
+    let x = (rng.next() % ns as u64) as u32;
+    let dist = |r: &Option<(u32, u32)>| -> u32 {
+        match r {
+            None => u32::MAX,
+            Some((s, e)) if *s <= x && x < *e => 0,
+            Some((s, e)) => ((x + ns - (e - 1)) % ns).min((s + ns - x) % ns),
+        }
+    };
+    let mut order: Vec<usize> = (0..view.len()).collect();
+    order.sort_by_key(|&i| dist(&view[i].2));
+    let mut cov = vec![0u32; ns as usize];
+    for (_, _, r) in view {
+        if let Some((s, e)) = r {
+            for c in &mut cov[*s as usize..*e as usize] {
+                *c += 1;
+            }
+        }
+    }
+    let mut dead = Vec::new();
+    let mut refused = 0;
+    for i in order {
+        if dead.len() >= k {
+            break;
+        }
+        if let Some((s, e)) = view[i].2 {
+            let span = &mut cov[s as usize..e as usize];
+            if span.iter().any(|&c| c <= 1) {
+                refused += 1;
+                continue;
+            }
+            for c in span {
+                *c -= 1;
+            }
+        }
+        dead.push(i);
+    }
+    let holders = view
+        .iter()
+        .filter(|(_, _, r)| r.is_some_and(|(s, e)| s <= x && x < e))
+        .count();
+    println!(
+        "CLUSTER: centre sector {x} ({holders} holders); killing {} of {k} \
+         asked, {refused} refused by the shield",
+        dead.len()
+    );
+    dead
+}
+
 /// Ops held by any node just before the kill, by sector: (start-up data,
 /// data published after the network settled).
 type DiskRef = (Vec<Vec<kitsune2_api::OpId>>, Vec<Vec<kitsune2_api::OpId>>);
@@ -698,7 +753,12 @@ async fn dieoff(
     let disk_ref = disk_reference(&harnesses, t_pub).await;
 
     // (2) One real die-off: drop k random nodes, watch the survivors.
-    let dead = rng.pick(n, k);
+    let dead = if std::env::var("SCALE_KILL_MODE").is_ok_and(|v| v == "cluster")
+    {
+        pick_cluster(settled, k, &mut rng)
+    } else {
+        rng.pick(n, k)
+    };
     let lost_now = orphaned(settled, &dead);
     let mut survivors: Vec<_> = harnesses
         .into_iter()
