@@ -19,6 +19,9 @@
 //!   for SCALE_RECOVER_S (default 300) seconds. SCALE_KILL2_PCT (default
 //!   0) adds a second wave: that share of the original nodes, killed from
 //!   the survivors SCALE_KILL2_AFTER_S (default 30) seconds after the first.
+//!   SCALE_KILL2_MODE=cluster kills around one region; SCALE_KILL2_PENDING
+//!   fires wave 2 once that many shrinks are pending; SCALE_KILL2_UNDETECTED=1
+//!   hides wave 2's deaths, for SCALE_KILL2_HIDE_S seconds (0 = to the end).
 //!
 //! Prints progress every 30 s and a summary line. Asserts nothing about
 //! speed; fails only if a sector drops below the target after every sector
@@ -30,7 +33,9 @@ mod common;
 use common::*;
 use kitsune2_api::{AgentInfoSigned, DhtArc};
 use kitsune2_dht::SECTOR_SIZE;
-use kitsune2_gossip::harness::K2GossipFunctionalTestFactory;
+use kitsune2_gossip::harness::{
+    K2GossipFunctionalTestFactory, set_sharding_ignore_unresponsive,
+};
 use kitsune2_gossip::{K2GossipConfig, K2ShardingConfig};
 use kitsune2_test_utils::space::TEST_SPACE_ID;
 use std::sync::Arc;
@@ -782,6 +787,23 @@ async fn dieoff(
     let kill2_pct: u32 = env("SCALE_KILL2_PCT", 0);
     let kill2_after: u64 = env("SCALE_KILL2_AFTER_S", 30);
     let k2 = (n * kill2_pct as usize).div_ceil(100);
+    // The attack the simulator's exploiters found: wave 2 clustered in one
+    // region (SCALE_KILL2_MODE=cluster), never detected
+    // (SCALE_KILL2_UNDETECTED=1, only require_recent_contact stops shrinks
+    // counting the dead), and fired as soon as at least
+    // SCALE_KILL2_PENDING shrinks are part-way through their wait (0 = fire
+    // at SCALE_KILL2_AFTER_S as before; that time is also the fallback).
+    let kill2_cluster =
+        std::env::var("SCALE_KILL2_MODE").is_ok_and(|v| v == "cluster");
+    let kill2_undetected = env("SCALE_KILL2_UNDETECTED", 0u32) == 1;
+    let kill2_pending: usize = env("SCALE_KILL2_PENDING", 0usize);
+    // How long wave 2's deaths stay hidden (0 = until the end of the run).
+    let kill2_hide_s: u64 = env("SCALE_KILL2_HIDE_S", 0u64);
+    let mut hidden_now = false;
+    let mut pending: std::collections::HashSet<String> = Default::default();
+    let mut ev_cursor = ev0;
+    let mut worst_pending = 0usize;
+    let mut worst_zero2 = 0usize;
     let mut wave2_at: Option<tokio::time::Instant> = None;
     let mut wave2_line = String::new();
     let mut back_at: Option<f64> = None;
@@ -797,10 +819,29 @@ async fn dieoff(
     let (mut data_worst, mut data_worst_pairs, mut data_worst_nodes) =
         (0usize, 0usize, 0usize);
     loop {
+        {
+            let ev = events();
+            let log = ev.lock().unwrap();
+            for (agent, m) in log.iter().skip(ev_cursor) {
+                match m.as_str() {
+                    ANNOUNCED => {
+                        pending.insert(agent.clone());
+                    }
+                    EXECUTED | STOOD_DOWN => {
+                        pending.remove(agent);
+                    }
+                    _ => {}
+                }
+            }
+            ev_cursor = log.len();
+        }
+        worst_pending = worst_pending.max(pending.len());
         if k2 > 0
             && wave2_at.is_none()
-            && start.elapsed() >= Duration::from_secs(kill2_after)
+            && ((kill2_pending > 0 && pending.len() >= kill2_pending)
+                || start.elapsed() >= Duration::from_secs(kill2_after))
         {
+            let pending_at_wave2 = pending.len();
             // The second wave, on the layout the first wave's repair has
             // reached by now: the loss chance over 10,000 random draws of
             // k2 survivors, then one real kill of k2 survivors.
@@ -817,7 +858,15 @@ async fn dieoff(
                     orphan_sum += o;
                 }
             }
-            let dead2 = rng.pick(m, k2);
+            let dead2 = if kill2_cluster {
+                pick_cluster(&view, k2, &mut rng)
+            } else {
+                rng.pick(m, k2)
+            };
+            if kill2_undetected {
+                set_sharding_ignore_unresponsive(true);
+                hidden_now = true;
+            }
             let lost2 = orphaned(&view, &dead2);
             dead_ids.extend(dead2.iter().map(|&i| view[i].0.clone()));
             survivors = survivors
@@ -826,13 +875,17 @@ async fn dieoff(
                 .filter_map(|(i, h)| (!dead2.contains(&i)).then_some(h))
                 .collect();
             wave2_line = format!(
-                "wave 2 at {kill2_after}s: below R {below} before it; killing {k2} of {m}                  survivors leaves a sector with no holder in {:.1}% of {draws} draws                  (mean {:.1} when it does); real kill: no holder {lost2}",
+                "wave 2 at {w2t:.0}s ({w2n} of {k2} killed, {w2mode}{w2und}, {pending_at_wave2} shrinks pending): below R {below} before it; killing {k2} of {m}                  survivors leaves a sector with no holder in {:.1}% of {draws} draws                  (mean {:.1} when it does); real kill: no holder {lost2}",
                 100.0 * lossy as f64 / draws as f64,
                 if lossy > 0 {
                     orphan_sum as f64 / lossy as f64
                 } else {
                     0.0
-                }
+                },
+                w2t = start.elapsed().as_secs_f64(),
+                w2n = dead2.len(),
+                w2mode = if kill2_cluster { "clustered" } else { "random" },
+                w2und = if kill2_undetected { ", undetected" } else { "" }
             );
             println!("DIEOFF {rule} N={n} R={target}: {wave2_line}");
             wave2_at = Some(tokio::time::Instant::now());
@@ -843,6 +896,9 @@ async fn dieoff(
         let zero = cov.iter().filter(|&&c| c == 0).count();
         let below = cov.iter().filter(|&&c| c < target).count();
         worst_zero = worst_zero.max(zero);
+        if wave2_at.is_some() {
+            worst_zero2 = worst_zero2.max(zero);
+        }
         let copies_now: u32 = cov.iter().sum();
         if copies_now > peak_copies {
             peak_copies = copies_now;
@@ -859,6 +915,16 @@ async fn dieoff(
         data_worst_nodes = data_worst_nodes.max(dc.false_nodes);
         lost_ops_worst = lost_ops_worst.max(dc.lost_ops);
         lost_secs_worst = lost_secs_worst.max(dc.lost_sectors);
+        if hidden_now
+            && kill2_hide_s > 0
+            && wave2_at.is_some_and(|w| w.elapsed().as_secs() >= kill2_hide_s)
+        {
+            set_sharding_ignore_unresponsive(false);
+            hidden_now = false;
+            println!(
+                "  deaths revealed {kill2_hide_s}s after wave 2: below R {below}, no holder {zero}"
+            );
+        }
         if below == 0 {
             match wave2_at {
                 None if back_at.is_none() => {
@@ -984,6 +1050,11 @@ async fn dieoff(
                 100.0 * top
             );
             if k2 > 0 {
+                set_sharding_ignore_unresponsive(false);
+                println!(
+                    "ATTACK {rule} N={n} R={target}: most shrinks pending at once {worst_pending};                      after wave 2, worst sectors with no live holder {worst_zero2};                      written data gone from every survivor at the end: {} ops in {} sectors",
+                    at_end.lost_ops, at_end.lost_sectors
+                );
                 println!(
                     "DIEOFF2 {rule} N={n} R={target}: {wave2_line}; back at R after wave 2: {}",
                     back2_at.map_or(
