@@ -326,6 +326,7 @@ async fn scale() {
         lag_sum.iter().map(|s| s / lag_n.max(1) as f64).collect();
     id_effect(&nodes, &rule, &lag).await;
     report_tracks(&rule, &track);
+    report_nodes(&rule, batch, &lag, &track, &final_view, &events);
     report_grows(&rule, target, &grows_seen);
     assert_eq!(dips, 0, "coverage fell below the target with no deaths");
     drop(nodes);
@@ -1211,6 +1212,52 @@ fn report_tracks(rule: &str, track: &[Vec<(f64, u32)>]) {
                     .collect::<Vec<_>>()
             );
         }
+    }
+}
+
+/// One line per node, to see which nodes end up holding the most: its
+/// join batch, mean lag estimate, how often and when it shrank, its final
+/// width, and how many shrink intents it announced and saw cancelled.
+fn report_nodes(
+    rule: &str,
+    batch: usize,
+    lag: &[f64],
+    track: &[Vec<(f64, u32)>],
+    view: &[AgentView],
+    events: &Events,
+) {
+    let ev = events.lock().unwrap();
+    let n_ev = |id: &str, what: &str| {
+        ev.iter().filter(|(a, m)| a == id && m == what).count()
+    };
+    let mut rows: Vec<_> = (0..track.len()).collect();
+    rows.sort_by_key(|&i| {
+        std::cmp::Reverse(track[i].last().map_or(0, |x| x.1))
+    });
+    for i in rows {
+        let t = &track[i];
+        let shrinks: Vec<&(f64, u32)> = t
+            .windows(2)
+            .filter(|w| w[1].1 < w[0].1)
+            .map(|w| &w[1])
+            .collect();
+        let id = view.get(i).map_or("", |v| v.0.as_str());
+        println!(
+            "NODE {rule}: node {i:3} batch {:2} lag {:.2}s final {:3} \
+             shrinks {:2} first {} last {} announced {:2} stood down {:2}",
+            i / batch.max(1),
+            lag.get(i).copied().unwrap_or(0.0),
+            t.last().map_or(0, |x| x.1),
+            shrinks.len(),
+            shrinks
+                .first()
+                .map_or("-".into(), |x| format!("{:.0}s", x.0)),
+            shrinks
+                .last()
+                .map_or("-".into(), |x| format!("{:.0}s", x.0)),
+            n_ev(id, ANNOUNCED),
+            n_ev(id, STOOD_DOWN),
+        );
     }
 }
 
