@@ -104,6 +104,9 @@ async fn scale() {
     let n: usize = env("SCALE_NODES", 50);
     let target: u32 = env("SCALE_TARGET", 3);
     let deadline_s: u64 = env("SCALE_DEADLINE_S", 900);
+    // Settle anyway after this many SETTLE periods with no change, even if
+    // some agent could still shrink (a share floor can hold agents there).
+    let settle_mult: u32 = env("SCALE_SETTLE_MULT", 4u32);
     let rule = std::env::var("SCALE_RULE").unwrap_or("default".into());
     let v7 = rule == "v7";
     let events = events();
@@ -272,7 +275,7 @@ async fn scale() {
             // first few shrinks can be over 15 s apart. Settle once no node
             // could still shrink, or after a long quiet spell regardless.
             && (could_shrink(&now, target).is_empty()
-                || stable_since.elapsed() >= SETTLE * 4)
+                || stable_since.elapsed() >= SETTLE * settle_mult)
         {
             break (true, now);
         }
