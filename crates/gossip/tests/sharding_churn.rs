@@ -103,6 +103,7 @@ fn config(target: u32, v7: bool, repair: bool) -> K2ShardingConfig {
         real_only_growth: real_only_growth(),
         expanding_repair: repair,
         repair_stagger: 2.0,
+        share_floor: share_floor(),
         pinned: false,
         probe_sibling_holders: probe_holders(),
         probe_interval_ms: 1_000,

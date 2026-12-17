@@ -77,6 +77,7 @@ fn v6(target: u32) -> K2ShardingConfig {
         real_only_growth: real_only_growth(),
         expanding_repair: false,
         repair_stagger: 2.0,
+        share_floor: share_floor(),
         pinned: false,
         probe_sibling_holders: probe_holders(),
         probe_interval_ms: 1_000,

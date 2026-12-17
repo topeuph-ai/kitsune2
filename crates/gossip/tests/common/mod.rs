@@ -46,6 +46,15 @@ pub fn real_only_growth() -> bool {
     std::env::var("SHARDING_REAL_ONLY").is_ok_and(|v| v == "1")
 }
 
+/// The fair-share floor for the functional tests: off unless
+/// `SHARDING_SHARE_FLOOR` gives a fraction (e.g. 1.0).
+pub fn share_floor() -> f64 {
+    std::env::var("SHARDING_SHARE_FLOOR")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0.0)
+}
+
 pub const GROW_ANNOUNCED: &str = "sharding: announcing grow intent";
 pub const GROW_EXECUTED: &str = "sharding: executed coordinated grow";
 pub const GROW_STOOD_DOWN: &str =

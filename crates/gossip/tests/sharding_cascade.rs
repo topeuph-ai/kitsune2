@@ -144,6 +144,7 @@ async fn cascade_run_ordered(
         real_only_growth: real_only_growth() && patient_lowest,
         expanding_repair: false,
         repair_stagger: 2.0,
+        share_floor: share_floor(),
         pinned: false,
         probe_sibling_holders: probe_holders(),
         probe_interval_ms: 1_000,

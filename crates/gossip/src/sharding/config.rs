@@ -276,6 +276,22 @@ pub struct K2ShardingConfig {
     #[cfg_attr(feature = "schema", schemars(default))]
     pub repair_stagger: f64,
 
+    /// Fair-share floor on shrinking, as a fraction of an even share.
+    ///
+    /// An agent does not shrink if its arc afterwards would be smaller
+    /// than `share_floor * ring * target_redundancy / visible agents`,
+    /// the share each agent would hold if the load were even (agents
+    /// counted from its own view, itself included). Without a floor,
+    /// agents that win their first shrink races can keep halving down to
+    /// a single sector, while agents whose intents keep being cancelled
+    /// are left holding most of the ring. Coverage rules are unchanged:
+    /// the floor only ever stops a shrink, so it cannot reduce copies.
+    /// 0 turns it off.
+    ///
+    /// Default: 0.0 (under test)
+    #[cfg_attr(feature = "schema", schemars(default))]
+    pub share_floor: f64,
+
     /// Keep the full arc and never shrink.
     ///
     /// For a machine that should hold everything: a server, or a site's
@@ -334,6 +350,7 @@ impl Default for K2ShardingConfig {
             real_only_growth: false,
             expanding_repair: false,
             repair_stagger: 2.0,
+            share_floor: 0.0,
             pinned: false,
             probe_sibling_holders: true,
             probe_interval_ms: 10_000,
@@ -374,6 +391,7 @@ mod tests {
         assert!(c.critical_repair);
         assert!(!c.real_only_growth);
         assert!(!c.expanding_repair);
+        assert_eq!(c.share_floor, 0.0);
         assert!(!c.pinned);
         assert!(c.probe_sibling_holders);
         assert!(!c.agentinfo_encoding);

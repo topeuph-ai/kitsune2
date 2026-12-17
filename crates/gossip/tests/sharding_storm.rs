@@ -116,6 +116,10 @@ async fn storm(patient_lowest: bool) {
             .is_ok_and(|v| v == "1"),
         expanding_repair: false,
         repair_stagger: 2.0,
+        share_floor: std::env::var("SHARDING_SHARE_FLOOR")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0.0),
         pinned: false,
         probe_sibling_holders: std::env::var("SHARDING_PROBE")
             .map_or(true, |v| v != "0"),

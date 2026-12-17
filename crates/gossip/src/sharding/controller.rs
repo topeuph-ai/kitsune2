@@ -613,7 +613,13 @@ impl K2Sharding {
         let mut shrink_cond = false;
         if ctl.declared_level > 0 {
             let (vs, ve) = vacate_half(ctl.home, ctl.declared_level);
-            shrink_cond = min_over(&shrink_cov, vs, ve) > cfg.target_redundancy;
+            shrink_cond = min_over(&shrink_cov, vs, ve) > cfg.target_redundancy
+                && !below_share_floor(
+                    ctl.declared_level - 1,
+                    visible_peers,
+                    cfg.target_redundancy,
+                    cfg.share_floor,
+                );
         }
 
         // Hysteresis scaled to our own measured staleness.
@@ -1780,6 +1786,17 @@ fn patient_recheck(
 
 /// Add one copy to every sector fully covered by a (sector-aligned)
 /// current storage arc.
+/// Whether an arc of `level` (2^level sectors) would be smaller than the
+/// fair-share floor: `frac * ring * r / visible`. A `frac` of 0 is off.
+fn below_share_floor(level: u8, visible: usize, r: u32, frac: f64) -> bool {
+    if frac <= 0.0 {
+        return false;
+    }
+    let share =
+        super::blocks::NUM_SECTORS as f64 * r as f64 / visible.max(1) as f64;
+    ((1u32 << level) as f64) < frac * share
+}
+
 fn add_cur_arc(cov: &mut [u32], arc: &DhtArc) {
     if matches!(arc, DhtArc::Empty) {
         return;
@@ -2464,6 +2481,17 @@ mod tests {
 
     /// The announce-time yield: a lower-id intent overlapping the half we
     /// would vacate holds us back; a higher-id one, or our own, does not.
+    #[test]
+    fn share_floor_stops_shrinks_below_an_even_share() {
+        // 100 agents, R = 6, ring 512: an even share is 30.72 sectors.
+        assert!(!below_share_floor(0, 100, 6, 0.0), "off");
+        assert!(below_share_floor(4, 100, 6, 1.0), "16 < 30.72");
+        assert!(!below_share_floor(5, 100, 6, 1.0), "32 >= 30.72");
+        assert!(!below_share_floor(4, 100, 6, 0.5), "16 >= 15.36");
+        assert!(below_share_floor(8, 2, 6, 1.0), "tiny network: full");
+        assert!(!below_share_floor(0, 0, 6, 0.0), "no peers, off");
+    }
+
     #[test]
     fn yield_only_to_overlapping_lower_ids() {
         let me = agent(b"mmm");
