@@ -86,6 +86,7 @@ async fn storm_over_iroh(num_nodes: usize) -> StormStats {
         pinned: false,
         probe_sibling_holders: probe_holders(),
         probe_interval_ms: 1_000,
+        probe_before_shrink: probe_before_shrink(),
     })
     .with_transport(
         IrohTransportFactory::create(),

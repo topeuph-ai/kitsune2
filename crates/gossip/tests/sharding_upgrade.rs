@@ -79,6 +79,7 @@ fn v6(target: u32) -> K2ShardingConfig {
         pinned: false,
         probe_sibling_holders: probe_holders(),
         probe_interval_ms: 1_000,
+        probe_before_shrink: probe_before_shrink(),
     }
 }
 

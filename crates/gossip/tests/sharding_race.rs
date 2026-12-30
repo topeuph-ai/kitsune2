@@ -121,6 +121,7 @@ async fn race_run(
         pinned: false,
         probe_sibling_holders: probe_holders(),
         probe_interval_ms: 1_000,
+        probe_before_shrink: probe_before_shrink(),
     });
 
     let a = factory.new_instance().await;

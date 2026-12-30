@@ -118,6 +118,8 @@ async fn storm(patient_lowest: bool) {
         probe_sibling_holders: std::env::var("SHARDING_PROBE")
             .map_or(true, |v| v != "0"),
         probe_interval_ms: 1_000,
+        probe_before_shrink: std::env::var("SHARDING_PROBE_SHRINK")
+            .is_ok_and(|v| v == "1"),
     });
 
     // Seed some data so gossip rounds have something to verify.

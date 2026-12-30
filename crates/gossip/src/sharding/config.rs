@@ -289,6 +289,28 @@ pub struct K2ShardingConfig {
     /// Default: 10,000 (10s)
     #[cfg_attr(feature = "schema", schemars(default))]
     pub probe_interval_ms: u32,
+
+    /// Before executing a shrink, probe every holder of the half to be
+    /// vacated that this node still counts, and go ahead only once every
+    /// probe has been delivered.
+    ///
+    /// `require_recent_contact` stops counting a holder that has been
+    /// silent for one wait, and the storm brake cancels pending shrinks
+    /// when a death is marked, but a holder that died less than one wait
+    /// ago and is not yet marked still counts. In the chaos soak this left
+    /// about one dip below target per 100 kills, within a few seconds of
+    /// a death. With this on, a shrink waits until each counted holder
+    /// has been reached; if any send fails, the agent stands down (the
+    /// failed send also marks the holder unresponsive, so the next check
+    /// counts it out). Holders already marked unresponsive are not
+    /// probed: they are already not counted.
+    ///
+    /// The polite-shrink simulator (`sim/stale_guard.py`) found this
+    /// removes shrinks below target after a die-off for V6+V4.
+    ///
+    /// Default: false (under test)
+    #[cfg_attr(feature = "schema", schemars(default))]
+    pub probe_before_shrink: bool,
 }
 
 impl Default for K2ShardingConfig {
@@ -316,6 +338,7 @@ impl Default for K2ShardingConfig {
             pinned: false,
             probe_sibling_holders: true,
             probe_interval_ms: 10_000,
+            probe_before_shrink: false,
         }
     }
 }
@@ -355,5 +378,6 @@ mod tests {
         assert!(!c.pinned);
         assert!(c.probe_sibling_holders);
         assert!(!c.agentinfo_encoding);
+        assert!(!c.probe_before_shrink);
     }
 }

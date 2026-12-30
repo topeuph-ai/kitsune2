@@ -56,6 +56,15 @@ pub fn probe_holders() -> bool {
     std::env::var("SHARDING_PROBE").map_or(true, |v| v != "0")
 }
 
+/// Whether the functional tests probe holders before each shrink
+/// (`probe_before_shrink`): off unless `SHARDING_PROBE_SHRINK=1`.
+pub fn probe_before_shrink() -> bool {
+    std::env::var("SHARDING_PROBE_SHRINK").is_ok_and(|v| v == "1")
+}
+
+pub const PROBE_BLOCKED: &str =
+    "sharding: shrink blocked, a holder did not answer its probe";
+
 /// Sharding-module log events, `(agent, message)`, in arrival order.
 pub type Events = Arc<Mutex<Vec<(String, String)>>>;
 

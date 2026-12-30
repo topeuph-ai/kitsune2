@@ -22,6 +22,7 @@ use kitsune2_api::{
 };
 use kitsune2_dht::SECTOR_SIZE;
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::sync::Mutex;
@@ -67,6 +68,35 @@ struct PendingShrink {
     expires_at: Timestamp,
     /// The announce-to-execute wait this intent was given.
     wait: Duration,
+    /// Probes sent before executing (`probe_before_shrink`), if any.
+    probe: Option<Arc<ShrinkProbe>>,
+}
+
+/// The outcome so far of the probes sent before a shrink.
+#[derive(Debug, Default)]
+struct ShrinkProbe {
+    /// Probes not yet delivered or failed.
+    outstanding: AtomicUsize,
+    /// Whether any probe failed.
+    failed: AtomicBool,
+}
+
+enum ProbeStatus {
+    Waiting,
+    Failed,
+    Answered,
+}
+
+impl ShrinkProbe {
+    fn status(&self) -> ProbeStatus {
+        if self.failed.load(Ordering::Acquire) {
+            ProbeStatus::Failed
+        } else if self.outstanding.load(Ordering::Acquire) > 0 {
+            ProbeStatus::Waiting
+        } else {
+            ProbeStatus::Answered
+        }
+    }
 }
 
 /// The sharding module implementation.
@@ -778,6 +808,7 @@ impl K2Sharding {
             vacate: range,
             expires_at,
             wait,
+            probe: None,
         });
         ctl.grow_acc = Duration::ZERO;
         tracing::debug!(
@@ -944,6 +975,7 @@ impl K2Sharding {
             vacate,
             expires_at,
             wait,
+            probe: None,
         });
 
         if cfg.agentinfo_encoding {
@@ -1077,7 +1109,7 @@ impl K2Sharding {
         };
 
         let r = self.config.target_redundancy;
-        let proceed = if self.patient() {
+        let mut proceed = if self.patient() {
             match patient_recheck(
                 cov,
                 live_intents,
@@ -1088,23 +1120,9 @@ impl K2Sharding {
                 Recheck::Proceed => true,
                 Recheck::StandDown => false,
                 Recheck::Wait => {
-                    // Keep the intent up and look again next interval.
-                    // Peers must keep seeing it for as long as we may
-                    // still act on it, so refresh it well before expiry.
-                    pending.execute_at = now + self.config.check_interval();
-                    if let Some(expires_at) = refreshed_expiry(
-                        pending.expires_at,
-                        pending.execute_at,
-                        pending.wait,
-                    ) {
-                        pending.expires_at = expires_at;
-                        self.publish_intent(
-                            agent,
-                            pending.vacate,
-                            pending.expires_at,
-                        )
-                        .await;
-                    }
+                    // Any probe answers would be stale by the time we act.
+                    pending.probe = None;
+                    self.defer_intent(agent, &mut pending, now).await;
                     tracing::debug!(
                         agent = ?agent.agent(),
                         "sharding: lowest racer waiting at re-check"
@@ -1116,6 +1134,33 @@ impl K2Sharding {
         } else {
             shrink_recheck(cov, live_intents, agent.agent(), pending.vacate, r)
         };
+
+        // Before acting on a view that may still count a holder that has
+        // just died, make sure every counted holder can be reached.
+        if proceed && self.config.probe_before_shrink {
+            let status = pending.probe.as_ref().map(|p| p.status());
+            match status {
+                None | Some(ProbeStatus::Waiting) => {
+                    if status.is_none() {
+                        pending.probe = Some(
+                            self.probe_vacate_holders(pending.vacate).await,
+                        );
+                    }
+                    self.defer_intent(agent, &mut pending, now).await;
+                    ctl.pending = Some(pending);
+                    return;
+                }
+                Some(ProbeStatus::Failed) => {
+                    tracing::info!(
+                        agent = ?agent.agent(),
+                        "sharding: shrink blocked, a holder did not answer \
+                         its probe"
+                    );
+                    proceed = false;
+                }
+                Some(ProbeStatus::Answered) => {}
+            }
+        }
         self.intents.remove(agent.agent());
 
         if proceed {
@@ -1166,6 +1211,116 @@ impl K2Sharding {
     /// last completed a gossip round with the peers we can see, clamped
     /// to the configured bounds. This is what the hysteresis and the
     /// intent wait scale from.
+    /// Keep a pending intent up and look again next interval. Peers must
+    /// keep seeing it for as long as we may still act on it, so refresh it
+    /// well before expiry.
+    async fn defer_intent(
+        &self,
+        agent: &DynLocalAgent,
+        pending: &mut PendingShrink,
+        now: Timestamp,
+    ) {
+        pending.execute_at = now + self.config.check_interval();
+        if let Some(expires_at) = refreshed_expiry(
+            pending.expires_at,
+            pending.execute_at,
+            pending.wait,
+        ) {
+            pending.expires_at = expires_at;
+            self.publish_intent(agent, pending.vacate, pending.expires_at)
+                .await;
+        }
+    }
+
+    /// Probe every remote holder of a sector of `vacate` not already
+    /// marked unresponsive, once per node, ignoring `probe_interval_ms`.
+    /// The returned record fills in as the sends complete; a failed send
+    /// also marks the holder unresponsive, as for any probe.
+    async fn probe_vacate_holders(
+        &self,
+        vacate: (u32, u32),
+    ) -> Arc<ShrinkProbe> {
+        let probe = Arc::new(ShrinkProbe::default());
+        let Some(transport) = self.transport.upgrade() else {
+            // Cannot reach anyone, so cannot vouch for anyone.
+            probe.failed.store(true, Ordering::Release);
+            return probe;
+        };
+        let peers = self.peer_store.get_all().await.unwrap_or_default();
+        let own: HashSet<AgentId> = self
+            .local_agent_store
+            .get_all()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .map(|a| a.agent().clone())
+            .collect();
+        let mut urls = HashSet::new();
+        for peer in &peers {
+            if peer.is_tombstone
+                || own.contains(&peer.agent)
+                || !holds_any(peer, &[vacate])
+            {
+                continue;
+            }
+            let Some(url) = peer.url.clone() else {
+                continue;
+            };
+            if let Ok(Some(_)) =
+                self.peer_meta_store.get_unresponsive(url.clone()).await
+            {
+                continue;
+            }
+            urls.insert(url);
+        }
+        if urls.is_empty() {
+            return probe;
+        }
+        probe.outstanding.store(urls.len(), Ordering::Release);
+        self.last_probe
+            .lock()
+            .expect("poisoned")
+            .extend(urls.iter().map(|u| (u.clone(), Timestamp::now())));
+        let msg = serialize_sharding_message(K2ShardingMessage {
+            msg: Some(k2_sharding_message::Msg::Probe(
+                K2ShardingProbeMessage {},
+            )),
+        });
+        let space_id = self.space_id.clone();
+        let record = probe.clone();
+        // Not awaited here: a send to a dead peer can block for the
+        // transport's connect timeout. The re-check waits on the record.
+        tokio::task::spawn(async move {
+            let sends = urls.into_iter().map(|url| {
+                let transport = transport.clone();
+                let space_id = space_id.clone();
+                let msg = msg.clone();
+                let record = record.clone();
+                async move {
+                    if let Err(e) = transport
+                        .send_module(
+                            url.clone(),
+                            space_id,
+                            SHARDING_MOD_NAME.to_string(),
+                            msg,
+                        )
+                        .await
+                    {
+                        tracing::debug!(
+                            ?e,
+                            %url,
+                            "sharding: pre-shrink probe failed"
+                        );
+                        record.failed.store(true, Ordering::Release);
+                    }
+                    record.outstanding.fetch_sub(1, Ordering::AcqRel);
+                }
+            });
+            futures::future::join_all(sends).await;
+        });
+        probe
+    }
+
     /// The wait between announcing and re-checking, for a given lag.
     fn wait_for(&self, lag: Duration) -> Duration {
         std::cmp::max(
@@ -1326,14 +1481,7 @@ impl K2Sharding {
                 let Some(url) = peer.url.clone() else {
                     continue;
                 };
-                let holds = halves.iter().any(|&(s, e)| {
-                    (s..e).any(|sector| {
-                        let lo = sector * SECTOR_SIZE;
-                        peer.storage_arc.contains(lo)
-                            && peer.storage_arc.contains(lo + (SECTOR_SIZE - 1))
-                    })
-                });
-                if !holds {
+                if !holds_any(peer, halves) {
                     continue;
                 }
                 if !probe_due(last.get(&url), now, interval) {
@@ -1502,6 +1650,18 @@ enum Recheck {
 }
 
 /// Do half-open sector ranges overlap?
+/// Whether `peer` declares every location of at least one sector in any of
+/// `halves`.
+fn holds_any(peer: &AgentInfoSigned, halves: &[(u32, u32)]) -> bool {
+    halves.iter().any(|&(s, e)| {
+        (s..e).any(|sector| {
+            let lo = sector * SECTOR_SIZE;
+            peer.storage_arc.contains(lo)
+                && peer.storage_arc.contains(lo + (SECTOR_SIZE - 1))
+        })
+    })
+}
+
 fn overlaps(a: (u32, u32), b: (u32, u32)) -> bool {
     a.0.max(b.0) < a.1.min(b.1)
 }

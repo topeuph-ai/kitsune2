@@ -58,6 +58,7 @@ fn config(target: u32, coordinated: bool, pinned: bool) -> K2ShardingConfig {
         pinned,
         probe_sibling_holders: probe_holders(),
         probe_interval_ms: 1_000,
+        probe_before_shrink: probe_before_shrink(),
     }
 }
 

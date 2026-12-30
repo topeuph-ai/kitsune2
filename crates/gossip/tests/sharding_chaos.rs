@@ -116,6 +116,7 @@ fn config(wait_ms: u32) -> K2ShardingConfig {
         pinned: false,
         probe_sibling_holders: probe_holders(),
         probe_interval_ms: 1_000,
+        probe_before_shrink: probe_before_shrink(),
     }
 }
 
@@ -164,6 +165,8 @@ struct Tally {
     waited: u64,
     executed: u64,
     stood_down: u64,
+    /// Shrinks blocked by a failed pre-shrink probe.
+    probe_blocked: u64,
     grew: u64,
     min_nodes: usize,
     max_nodes: usize,
@@ -178,6 +181,7 @@ fn drain_events(t: &mut Tally) {
             WAITED => t.waited += 1,
             EXECUTED => t.executed += 1,
             STOOD_DOWN => t.stood_down += 1,
+            PROBE_BLOCKED => t.probe_blocked += 1,
             GREW => t.grew += 1,
             _ => {}
         }
@@ -199,8 +203,9 @@ async fn chaos_soak_v6() {
     set_sharding_ignore_unresponsive(undetected);
     let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     println!(
-        "chaos: {secs} s, seed {seed}, wait {wait_ms} ms, recent contact          {}, undetected deaths {undetected}",
-        recent_contact()
+        "chaos: {secs} s, seed {seed}, wait {wait_ms} ms, recent contact          {}, undetected deaths {undetected}, probe before shrink {}",
+        recent_contact(),
+        probe_before_shrink()
     );
 
     let factory = K2GossipFunctionalTestFactory::create(
